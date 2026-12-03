@@ -7,7 +7,8 @@
 parse_gloria_sut(path, year, version = 60)
 }
 \arguments{
-\item{path}{A character string representing the directory path containing Gloria database files.}
+\item{path}{A character string representing a GLORIA year folder, its parent
+folder, or a direct MRIO \code{.zip} archive.}
 
 \item{year}{An integer specifying the database year.}
 
@@ -20,7 +21,12 @@ opaque proxies (not R lists); extract element \code{i} with
 \code{JuliaConnectoR::juliaCall("Base.getindex", x, i)}.
 }
 \description{
-Parse Gloria Supply-Use Tables (SUT) files for a given year.
+Parse GLORIA Supply-Use Tables (SUT) files for a given year
+from a year folder, its parent folder, or a direct MRIO \code{.zip} archive.
+When both an unzipped folder and a \code{.zip} archive exist, the unzipped
+folder wins. The ZIP path inflates entries serially; the fast routes are
+unzipping once (memory-mapped folder reads) or using the JLD2 cache via
+\code{\link[=Gloria]{Gloria()}}.
 }
 \details{
 Parse Gloria Supply-Use Tables (SUT) files

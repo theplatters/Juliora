@@ -216,15 +216,6 @@ using XLSX
         @test_throws P.ParserError P.parse(P.QFile(), UInt8.(collect("1.0\n2.0\n")); n_regions = 1, n_sectors = 1)
     end
 
-    @testset "satellite suffix honors price" begin
-        @test P.gloria_satellite_suffix("T", 2019, 60) ==
-            "_120secMother_AllCountries_002_TQ-Results_2019_060_Markup001(full).csv"
-        @test P.gloria_satellite_suffix("T", 2019, 60, P.BasePrice()) == P.gloria_satellite_suffix("T", 2019, 60)
-        pp = P.gloria_satellite_suffix("T", 2019, 60, P.PPrice())
-        @test pp == "_120secMother_AllCountries_002_TQ-Results_2019_060_Markup005(full).csv"
-        @test occursin(P.get_extension(P.PPrice()), pp)
-    end
-
     @testset "Type Stability" begin
         bytes_t = UInt8.(collect("1.0,2.0\n3.0,4.0\n"))
         @test (@inferred P.parse(P.TFile(), bytes_t; n_regions = 1, n_sectors = 1)) isa Tuple{Matrix{Float64}, Matrix{Float64}}
@@ -236,21 +227,342 @@ using XLSX
         @test (@inferred P.parse(P.YFile(), bytes_y; n_regions = 1, n_sectors = 1)) isa Matrix{Float64}
     end
 
+    @testset "GloriaSource" begin
+        # Public API surface and deleted legacy symbols
+        @test !(:parse_gloria in names(Juliora))
+        @test :parse_gloria_sut in names(Juliora)
+        @test :Gloria in names(Juliora)
+        @test length(methods(Juliora.parse_gloria_sut)) == 1
+        for sym in (
+                :AbstractPrice, :BasePrice, :PPrice, :get_extension,
+                :resolve_gloria_base_path, :_parse_sut_dir_sequence, :_parse_sut_zip_sequence,
+                :read_satellites, :Zipped, :Unzipped, :find_readme_path, :base_gloria_name,
+            )
+            @test !isdefined(P, sym)
+        end
+
+        function write_mini_readme(path::String)
+            XLSX.writetable(
+                path, [
+                    "Regions" => DataFrame(Region_acronyms = ["R1"], Region_names = ["Region 1"]),
+                    "Sectors" => DataFrame(Sector_names = ["S1"]),
+                    "Value added and final demand" => DataFrame(
+                        Value_added_names = Union{String, Missing}["VA1", missing, missing, missing, missing, missing],
+                        Final_demand_names = ["FD1", "FD2", "FD3", "FD4", "FD5", "FD6"],
+                    ),
+                    "Satellites" => DataFrame(Sat_indicator = ["CO2"], Sat_head_indicator = ["Air"], Sat_unit = ["kg"]),
+                ]; overwrite = true
+            )
+            return path
+        end
+
+        year = 2020
+        version = 60
+        t_payload = "1.0,2.0\n3.0,4.0\n"
+        y_payload = "0.0,0.0,0.0,0.0,0.0,0.0\n5.0,5.0,5.0,5.0,5.0,5.0\n"
+        v_payload = "6.0,0.0\n7.0,0.0\n"
+        q_payload = "0.25,0.0\n"
+
+        # Non-hardcoded release prefixes (different dates for MRIO vs satellites)
+        t_name = "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"
+        y_name = "20240417_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_Markup001(full).csv"
+        v_name = "20240417_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_Markup001(full).csv"
+        q_name = "20250901_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"
+
+        # 1. Year folder, parent folder, direct ZIP, and identical bytes across both readers
+        mktempdir() do parent_dir
+            year_dir = joinpath(parent_dir, string(year))
+            mkpath(year_dir)
+            readme_file = write_mini_readme(joinpath(parent_dir, "GLORIA_ReadMe_0$(version).xlsx"))
+
+            # ZIP-only layout first
+            mrio_zip = joinpath(year_dir, "GLORIA_MRIOs_$(version)_$(year).zip")
+            ZipArchives.ZipWriter(mrio_zip) do w
+                ZipArchives.zip_newfile(w, t_name)
+                write(w, t_payload)
+                ZipArchives.zip_newfile(w, y_name)
+                write(w, y_payload)
+                ZipArchives.zip_newfile(w, v_name)
+                write(w, v_payload)
+            end
+
+            sat_zip = joinpath(year_dir, "GLORIA_SatelliteAccounts_0$(version)_$(year).zip")
+            ZipArchives.ZipWriter(sat_zip) do w
+                ZipArchives.zip_newfile(w, "nested/" * q_name)
+                write(w, q_payload)
+            end
+
+            src_year_zip = @inferred P.GloriaSource(year_dir; year = year, version = version)
+            src_parent_zip = @inferred P.GloriaSource(parent_dir; year = year, version = version)
+            src_direct_zip = @inferred P.GloriaSource(mrio_zip; year = year, version = version)
+            src_trailing = P.GloriaSource(year_dir * "/"; year = year, version = version)
+
+            @test src_year_zip == src_parent_zip
+            @test src_year_zip == src_direct_zip
+            @test src_year_zip == src_trailing
+            @test src_year_zip.mrio.kind === P.GLORIA_ZIP
+            @test src_year_zip.satellites.kind === P.GLORIA_ZIP
+            @test (@inferred P.readme_path(src_year_zip)) == abspath(readme_file)
+
+            zip_bytes = Dict(k => (@inferred P.entry_bytes(src_year_zip, k)) for k in (:T, :Y, :VA, :Q))
+            @test zip_bytes[:T] == Vector{UInt8}(t_payload)
+            @test zip_bytes[:Y] == Vector{UInt8}(y_payload)
+            @test zip_bytes[:VA] == Vector{UInt8}(v_payload)
+            @test zip_bytes[:Q] == Vector{UInt8}(q_payload)
+            @test_throws ArgumentError P.entry_bytes(src_year_zip, :X)
+
+            # Now add unzipped folders alongside the ZIPs: unzipped folder wins for both MRIO and satellites
+            mrio_dir = joinpath(year_dir, "GLORIA_MRIOs_$(version)_$(year)")
+            mkpath(mrio_dir)
+            write(joinpath(mrio_dir, t_name), t_payload)
+            write(joinpath(mrio_dir, y_name), y_payload)
+            write(joinpath(mrio_dir, v_name), v_payload)
+
+            sat_dir = joinpath(year_dir, "GLORIA_SatelliteAccounts_0$(version)_$(year)")
+            mkpath(sat_dir)
+            write(joinpath(sat_dir, q_name), q_payload)
+
+            src_year_dir = P.GloriaSource(year_dir; year = year, version = version)
+            src_parent_dir = P.GloriaSource(parent_dir; year = year, version = version)
+            @test src_year_dir == src_parent_dir
+            @test src_year_dir.mrio.kind === P.GLORIA_DIR
+            @test src_year_dir.satellites.kind === P.GLORIA_DIR
+
+            # entry_bytes returns identical bytes from both readers
+            for kind in (:T, :Y, :VA, :Q)
+                @test (@inferred P.entry_bytes(src_year_dir, kind)) == zip_bytes[kind]
+            end
+
+            # Even when the folder holds different bytes, unzipped folder wins for folder paths
+            # while a direct ZIP path still reads the ZIP.
+            write(joinpath(mrio_dir, t_name), "9.0,8.0\n7.0,6.0\n")
+            @test P.entry_bytes(P.GloriaSource(year_dir; year = year, version = version), :T) == Vector{UInt8}("9.0,8.0\n7.0,6.0\n")
+            @test P.entry_bytes(P.GloriaSource(mrio_zip; year = year, version = version), :T) == Vector{UInt8}(t_payload)
+        end
+
+        # 2. Invalid layouts and removed fuzzy subfolder scan
+        mktempdir() do tmpdir
+            # Non-existent path
+            err_missing = try
+                P.GloriaSource(joinpath(tmpdir, "missing"); year = year, version = version)
+                nothing
+            catch e
+                e
+            end
+            @test err_missing isa P.ParserError
+            @test occursin("Accepted GLORIA paths", err_missing.msg)
+
+            # Non-ZIP file
+            txt_file = joinpath(tmpdir, "not_a_zip.txt")
+            write(txt_file, "hello")
+            err_file = try
+                P.GloriaSource(txt_file; year = year, version = version)
+                nothing
+            catch e
+                e
+            end
+            @test err_file isa P.ParserError
+            @test occursin("Accepted GLORIA paths", err_file.msg)
+
+            # Fuzzy "GLORIA + year" subfolder is no longer accepted
+            fuzzy_dir = joinpath(tmpdir, "GLORIA_custom_$(year)")
+            mkpath(fuzzy_dir)
+            write(joinpath(fuzzy_dir, t_name), t_payload)
+            write(joinpath(fuzzy_dir, y_name), y_payload)
+            write(joinpath(fuzzy_dir, v_name), v_payload)
+            err_fuzzy = try
+                P.GloriaSource(tmpdir; year = year, version = version, require_satellites = false, require_readme = false)
+                nothing
+            catch e
+                e
+            end
+            @test err_fuzzy isa P.ParserError
+            @test occursin("Accepted GLORIA paths", err_fuzzy.msg)
+        end
+
+        # 3. Zero or multiple suffix matches raise ParserError listing candidates (folder & ZIP)
+        mktempdir() do tmpdir
+            mrio_dir = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year)")
+            mkpath(mrio_dir)
+            other_t = "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup005(full).csv"
+            write(joinpath(mrio_dir, other_t), t_payload)
+
+            src_dir = P.GloriaSource(tmpdir; year = year, version = version, require_satellites = false, require_readme = false)
+            err_zero_dir = try
+                P.entry_bytes(src_dir, :T)
+                nothing
+            catch e
+                e
+            end
+            @test err_zero_dir isa P.ParserError
+            @test occursin(other_t, err_zero_dir.msg)
+
+            # Multiple matches in folder
+            t_dup1 = "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"
+            t_dup2 = "20260121_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"
+            write(joinpath(mrio_dir, t_dup1), t_payload)
+            write(joinpath(mrio_dir, t_dup2), t_payload)
+            err_multi_dir = try
+                P.entry_bytes(src_dir, :T)
+                nothing
+            catch e
+                e
+            end
+            @test err_multi_dir isa P.ParserError
+            @test occursin(t_dup1, err_multi_dir.msg)
+            @test occursin(t_dup2, err_multi_dir.msg)
+
+            # Zero and multiple matches in ZIP
+            zip_zero = joinpath(tmpdir, "zero.zip")
+            ZipArchives.ZipWriter(zip_zero) do w
+                ZipArchives.zip_newfile(w, other_t)
+                write(w, t_payload)
+            end
+            src_zip_zero = P.GloriaSource(zip_zero; year = year, version = version, require_satellites = false, require_readme = false)
+            err_zero_zip = try
+                P.entry_bytes(src_zip_zero, :T)
+                nothing
+            catch e
+                e
+            end
+            @test err_zero_zip isa P.ParserError
+            @test occursin(other_t, err_zero_zip.msg)
+
+            zip_multi = joinpath(tmpdir, "multi.zip")
+            ZipArchives.ZipWriter(zip_multi) do w
+                ZipArchives.zip_newfile(w, t_dup1)
+                write(w, t_payload)
+                ZipArchives.zip_newfile(w, t_dup2)
+                write(w, t_payload)
+            end
+            src_zip_multi = P.GloriaSource(zip_multi; year = year, version = version, require_satellites = false, require_readme = false)
+            err_multi_zip = try
+                P.entry_bytes(src_zip_multi, :T)
+                nothing
+            catch e
+                e
+            end
+            @test err_multi_zip isa P.ParserError
+            @test occursin(t_dup1, err_multi_zip.msg)
+            @test occursin(t_dup2, err_multi_zip.msg)
+        end
+
+        # 4. Readme version matching and `readme =` keyword
+        mktempdir() do parent_dir
+            year_dir = joinpath(parent_dir, string(year))
+            mkpath(joinpath(year_dir, "GLORIA_MRIOs_$(version)_$(year)"))
+            mkpath(joinpath(year_dir, "GLORIA_SatelliteAccounts_0$(version)_$(year)"))
+
+            # Non-version readme is rejected (no non-version fallback)
+            unversioned = write_mini_readme(joinpath(year_dir, "GLORIA_ReadMe.xlsx"))
+            wrong_ver = write_mini_readme(joinpath(year_dir, "GLORIA_ReadMe_059.xlsx"))
+            err_no_ver = try
+                P.GloriaSource(year_dir; year = year, version = version)
+                nothing
+            catch e
+                e
+            end
+            @test err_no_ver isa P.ParserError
+            @test occursin("GLORIA_ReadMe.xlsx", err_no_ver.msg)
+            @test occursin("GLORIA_ReadMe_059.xlsx", err_no_ver.msg)
+
+            # `readme =` keyword overrides lookup (even for unversioned path)
+            src_override = P.GloriaSource(year_dir; year = year, version = version, readme = unversioned)
+            @test P.readme_path(src_override) == unversioned
+            @test_throws P.ParserError P.GloriaSource(year_dir; year = year, version = version, readme = joinpath(year_dir, "nope.xlsx"))
+
+            # Version-token fallback readme succeeds
+            fallback_rm = write_mini_readme(joinpath(year_dir, "custom_ReadMe_0$(version)_notes.xlsx"))
+            @test P.readme_path(P.GloriaSource(year_dir; year = year, version = version)) == abspath(fallback_rm)
+
+            # Multiple fallback readmes in the same folder raise ParserError listing candidates
+            fallback_rm2 = write_mini_readme(joinpath(year_dir, "extra_ReadMe_0$(version).xlsx"))
+            err_multi_rm = try
+                P.GloriaSource(year_dir; year = year, version = version)
+                nothing
+            catch e
+                e
+            end
+            @test err_multi_rm isa P.ParserError
+            @test occursin("custom_ReadMe_0$(version)_notes.xlsx", err_multi_rm.msg)
+            @test occursin("extra_ReadMe_0$(version).xlsx", err_multi_rm.msg)
+
+            # Exact `GLORIA_ReadMe_0{version}.xlsx` in parent beats fallback in year dir
+            parent_exact = write_mini_readme(joinpath(parent_dir, "GLORIA_ReadMe_0$(version).xlsx"))
+            @test P.readme_path(P.GloriaSource(year_dir; year = year, version = version)) == abspath(parent_exact)
+
+            # Exact `GLORIA_ReadMe_0{version}.xlsx` in year dir beats parent exact
+            year_exact = write_mini_readme(joinpath(year_dir, "GLORIA_ReadMe_0$(version).xlsx"))
+            @test P.readme_path(P.GloriaSource(year_dir; year = year, version = version)) == abspath(year_exact)
+
+            # Strict version token: version 6 must not match 060 readme
+            mkpath(joinpath(year_dir, "GLORIA_MRIOs_6_$(year)"))
+            mkpath(joinpath(year_dir, "GLORIA_SatelliteAccounts_06_$(year)"))
+            @test_throws P.ParserError P.GloriaSource(year_dir; year = year, version = 6)
+        end
+
+        # 5. Satellite container resolution: unzipped preferred, strict version token, zero/multiple errors
+        mktempdir() do tmpdir
+            mkpath(joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year)"))
+            write_mini_readme(joinpath(tmpdir, "GLORIA_ReadMe_0$(version).xlsx"))
+
+            # Missing satellite container
+            @test_throws P.ParserError P.GloriaSource(tmpdir; year = year, version = version)
+
+            # Wrong version satellite container (version 6 must not match 060)
+            sat_060_zip = joinpath(tmpdir, "GLORIA_SatelliteAccounts_060_$(year).zip")
+            ZipArchives.ZipWriter(sat_060_zip) do w
+                ZipArchives.zip_newfile(w, q_name)
+                write(w, q_payload)
+            end
+            mkpath(joinpath(tmpdir, "GLORIA_MRIOs_6_$(year)"))
+            write_mini_readme(joinpath(tmpdir, "GLORIA_ReadMe_06.xlsx"))
+            err_sat_ver = try
+                P.GloriaSource(tmpdir; year = year, version = 6)
+                nothing
+            catch e
+                e
+            end
+            @test err_sat_ver isa P.ParserError
+            @test occursin("060", err_sat_ver.msg)
+
+            # Unzipped folder preferred over ZIP even when ZIP name sorts earlier
+            sat_folder = joinpath(tmpdir, "GLORIA_Satellite_060_$(year)")
+            mkpath(sat_folder)
+            write(joinpath(sat_folder, q_name), "4.5,0.0\n")
+            src_sat = P.GloriaSource(tmpdir; year = year, version = version)
+            @test src_sat.satellites.kind === P.GLORIA_DIR
+            @test src_sat.satellites.path == abspath(sat_folder)
+            @test P.entry_bytes(src_sat, :Q) == Vector{UInt8}("4.5,0.0\n")
+
+            # Multiple matching satellite folders raise ParserError listing candidates
+            sat_folder2 = joinpath(tmpdir, "GLORIA_SatelliteAccounts_060_$(year)")
+            mkpath(sat_folder2)
+            err_sat_multi = try
+                P.GloriaSource(tmpdir; year = year, version = version)
+                nothing
+            catch e
+                e
+            end
+            @test err_sat_multi isa P.ParserError
+            @test occursin("GLORIA_Satellite_060_$(year)", err_sat_multi.msg)
+            @test occursin("GLORIA_SatelliteAccounts_060_$(year)", err_sat_multi.msg)
+        end
+    end
+
     @testset "parse_gloria_sut" begin
         mktempdir() do tmpdir
             year = 2020
             version = 60
-            price = P.BasePrice()
-            ext = P.get_extension(price)
 
             zip_name = "GLORIA_MRIOs_$(version)_$(year).zip"
             zip_path = joinpath(tmpdir, zip_name)
 
-            t_file = "20260121_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_$(ext).csv"
-            y_file = "20260121_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_$(ext).csv"
-            va_file = "20260121_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_$(ext).csv"
+            t_file = "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"
+            y_file = "20240417_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_Markup001(full).csv"
+            va_file = "20240417_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_Markup001(full).csv"
 
-            # 1. Valid inputs/syntax
+            # 1. Valid inputs from ZIP (folder path and direct ZIP path)
             ZipArchives.ZipWriter(zip_path) do w
                 ZipArchives.zip_newfile(w, t_file)
                 write(w, "1.0,2.0\n3.0,4.0\n")
@@ -260,8 +572,8 @@ using XLSX
                 write(w, "6.0,0.0\n7.0,0.0\n")
             end
 
-            sut = P.parse_gloria_sut(tmpdir, year; version = version, price = price)
-            @test P.parse_gloria_sut(zip_path, year; version = version, price = price) == sut
+            sut = P.parse_gloria_sut(tmpdir, year; version = version)
+            @test P.parse_gloria_sut(zip_path, year; version = version) == sut
             @test sut isa Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
             V, U, Y, VA = sut
             @test V == [2.0;;]
@@ -269,37 +581,33 @@ using XLSX
             @test Y == [5.0 5.0 5.0 5.0 5.0 5.0]
             @test VA == [6.0; 7.0;;]
 
-            # A direct ZIP remains authoritative when an extracted sibling has
-            # conflicting data.
-            conflicting_dir = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year)")
-            mkpath(conflicting_dir)
-            write(joinpath(conflicting_dir, t_file), "9.0,9.0\n9.0,9.0\n")
-            write(joinpath(conflicting_dir, y_file), "0.0,0.0,0.0,0.0,0.0,0.0\n9.0,9.0,9.0,9.0,9.0,9.0\n")
-            write(joinpath(conflicting_dir, va_file), "9.0,0.0\n9.0,0.0\n")
-            @test P.parse_gloria_sut(zip_path, year; version = version, price = price)[1] == [2.0;;]
+            # Unzipped folder wins over ZIP for directory path, while direct ZIP stays authoritative
+            unzipped_dir = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year)")
+            mkpath(unzipped_dir)
+            write(joinpath(unzipped_dir, t_file), "9.0,9.0\n9.0,9.0\n")
+            write(joinpath(unzipped_dir, y_file), "0.0,0.0,0.0,0.0,0.0,0.0\n9.0,9.0,9.0,9.0,9.0,9.0\n")
+            write(joinpath(unzipped_dir, va_file), "9.0,0.0\n9.0,0.0\n")
+            @test P.parse_gloria_sut(tmpdir, year; version = version)[1] == [9.0;;]
+            @test P.parse_gloria_sut(zip_path, year; version = version)[1] == [2.0;;]
 
-            # Test type stability via a helper
+            # Type stability via a helper
             function run_parse()
-                P.parse_gloria_sut(tmpdir, year; version = version, price = price)
+                return P.parse_gloria_sut(tmpdir, year; version = version)
             end
             @test (@inferred run_parse()) isa Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
 
             # 2. Empty inputs
-            zip_name_empty = "GLORIA_MRIOs_$(version)_$(year + 1).zip"
-            zip_path_empty = joinpath(tmpdir, zip_name_empty)
-            t_file_empty = "20260121_120secMother_AllCountries_002_T-Results_$(year + 1)_0$(version)_$(ext).csv"
-            y_file_empty = "20260121_120secMother_AllCountries_002_Y-Results_$(year + 1)_0$(version)_$(ext).csv"
-            va_file_empty = "20260121_120secMother_AllCountries_002_V-Results_$(year + 1)_0$(version)_$(ext).csv"
+            zip_path_empty = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year + 1).zip")
             ZipArchives.ZipWriter(zip_path_empty) do w
-                ZipArchives.zip_newfile(w, t_file_empty)
+                ZipArchives.zip_newfile(w, "20240417_T-Results_$(year + 1)_0$(version)_Markup001(full).csv")
                 write(w, "")
-                ZipArchives.zip_newfile(w, y_file_empty)
+                ZipArchives.zip_newfile(w, "20240417_Y-Results_$(year + 1)_0$(version)_Markup001(full).csv")
                 write(w, "")
-                ZipArchives.zip_newfile(w, va_file_empty)
+                ZipArchives.zip_newfile(w, "20240417_V-Results_$(year + 1)_0$(version)_Markup001(full).csv")
                 write(w, "")
             end
 
-            sut_empty = P.parse_gloria_sut(tmpdir, year + 1; version = version, price = price)
+            sut_empty = P.parse_gloria_sut(tmpdir, year + 1; version = version)
             @test sut_empty isa Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
             V_e, U_e, Y_e, VA_e = sut_empty
             @test size(V_e) == (0, 0)
@@ -307,128 +615,18 @@ using XLSX
             @test size(Y_e) == (0, 0)
             @test size(VA_e) == (0, 0)
 
-            # 3. Invalid/malformed inputs (missing VA file entry)
-            zip_name_missing = "GLORIA_MRIOs_$(version)_$(year + 2).zip"
-            zip_path_missing = joinpath(tmpdir, zip_name_missing)
-            t_file_missing = "20260121_120secMother_AllCountries_002_T-Results_$(year + 2)_0$(version)_$(ext).csv"
-            y_file_missing = "20260121_120secMother_AllCountries_002_Y-Results_$(year + 2)_0$(version)_$(ext).csv"
+            # 3. Missing VA entry throws ParserError
+            zip_path_missing = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year + 2).zip")
             ZipArchives.ZipWriter(zip_path_missing) do w
-                ZipArchives.zip_newfile(w, t_file_missing)
-                write(w, "1.0,0.0\n")
-                ZipArchives.zip_newfile(w, y_file_missing)
-                write(w, "3.0,0.0\n")
+                ZipArchives.zip_newfile(w, "20240417_T-Results_$(year + 2)_0$(version)_Markup001(full).csv")
+                write(w, "1.0,2.0\n3.0,4.0\n")
+                ZipArchives.zip_newfile(w, "20240417_Y-Results_$(year + 2)_0$(version)_Markup001(full).csv")
+                write(w, "0.0,0.0,0.0,0.0,0.0,0.0\n5.0,5.0,5.0,5.0,5.0,5.0\n")
             end
-            @test_throws Exception P.parse_gloria_sut(tmpdir, year + 2; version = version, price = price)
+            @test_throws P.ParserError P.parse_gloria_sut(tmpdir, year + 2; version = version)
 
-            # 4. Unzipped Directory Parsing Tests
-            # Setup unzipped directory directly
-            unzipped_dir = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year)")
-            mkpath(unzipped_dir)
-            write(joinpath(unzipped_dir, t_file), "1.0,2.0\n3.0,4.0\n")
-            write(joinpath(unzipped_dir, y_file), "0.0,0.0,0.0,0.0,0.0,0.0\n5.0,5.0,5.0,5.0,5.0,5.0\n")
-            write(joinpath(unzipped_dir, va_file), "6.0,0.0\n7.0,0.0\n")
-
-            # Test explicit is_unzipped = true with direct directory path
-            sut_unzipped1 = P.parse_gloria_sut(unzipped_dir, year, true; version = version, price = price)
-            @test sut_unzipped1 isa Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
-            V_uz1, U_uz1, Y_uz1, VA_uz1 = sut_unzipped1
-            @test V_uz1 == [2.0;;]
-            @test U_uz1 == [3.0;;]
-
-            # Test explicit is_unzipped = true with parent directory path
-            sut_unzipped2 = P.parse_gloria_sut(tmpdir, year, true; version = version, price = price)
-            @test sut_unzipped2 isa Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
-            V_uz2, U_uz2, Y_uz2, VA_uz2 = sut_unzipped2
-            @test V_uz2 == [2.0;;]
-
-            # Test automatic detection (fallback) when zip file does not exist
-            # Create a new year for testing fallback without a zip file
-            year_auto = year + 4
-            t_file_auto = "20260121_120secMother_AllCountries_002_T-Results_$(year_auto)_0$(version)_$(ext).csv"
-            y_file_auto = "20260121_120secMother_AllCountries_002_Y-Results_$(year_auto)_0$(version)_$(ext).csv"
-            va_file_auto = "20260121_120secMother_AllCountries_002_V-Results_$(year_auto)_0$(version)_$(ext).csv"
-
-            unzipped_dir_auto = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year_auto)")
-            mkpath(unzipped_dir_auto)
-            write(joinpath(unzipped_dir_auto, t_file_auto), "1.0,2.0\n3.0,4.0\n")
-            write(joinpath(unzipped_dir_auto, y_file_auto), "0.0,0.0,0.0,0.0,0.0,0.0\n5.0,5.0,5.0,5.0,5.0,5.0\n")
-            write(joinpath(unzipped_dir_auto, va_file_auto), "6.0,0.0\n7.0,0.0\n")
-
-            # Since no zip file exists for year_auto in tmpdir, it should detect and parse the unzipped directory
-            sut_auto = P.parse_gloria_sut(tmpdir, year_auto; version = version, price = price)
-            @test sut_auto isa Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
-            V_auto, U_auto, Y_auto, VA_auto = sut_auto
-            @test V_auto == [2.0;;]
-
-            # Test non-existent unzipped directory path throws exception
-            @test_throws Exception P.parse_gloria_sut(joinpath(tmpdir, "does_not_exist"), year, true; version = version, price = price)
-
-            # The legacy is_unzipped flag is honored, not ignored
-            @test_throws P.ParserError P.parse_gloria_sut(zip_path, year, true; version = version, price = price)
-            @test P.parse_gloria_sut(tmpdir, year, false; version = version, price = price)[1] == [2.0;;]
-
-            # Unzipped-only year: false demands a ZIP, true parses the directory
-            year_dir_only = year + 5
-            t_file_dir = "20260121_120secMother_AllCountries_002_T-Results_$(year_dir_only)_0$(version)_$(ext).csv"
-            y_file_dir = "20260121_120secMother_AllCountries_002_Y-Results_$(year_dir_only)_0$(version)_$(ext).csv"
-            va_file_dir = "20260121_120secMother_AllCountries_002_V-Results_$(year_dir_only)_0$(version)_$(ext).csv"
-            unzipped_dir_only = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year_dir_only)")
-            mkpath(unzipped_dir_only)
-            write(joinpath(unzipped_dir_only, t_file_dir), "1.0,2.0\n3.0,4.0\n")
-            write(joinpath(unzipped_dir_only, y_file_dir), "0.0,0.0,0.0,0.0,0.0,0.0\n5.0,5.0,5.0,5.0,5.0,5.0\n")
-            write(joinpath(unzipped_dir_only, va_file_dir), "6.0,0.0\n7.0,0.0\n")
-            @test_throws P.ParserError P.parse_gloria_sut(tmpdir, year_dir_only, false; version = version, price = price)
-            @test P.parse_gloria_sut(tmpdir, year_dir_only, true; version = version, price = price)[1] == [2.0;;]
-        end
-    end
-
-    @testset "satellite path and readers" begin
-        mktempdir() do tmpdir
-            year = 2019
-            version = 60
-            q_suffix = "_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"
-            q_name = "20260121$(q_suffix)"
-
-            write(joinpath(tmpdir, "notes.txt"), "ignore me")
-            sat_dir = joinpath(tmpdir, "GLORIA_SatelliteAccounds_060_$(year)")
-            mkpath(sat_dir)
-            write(joinpath(sat_dir, q_name), "1.0,2.0\n3.0,4.0\n")
-
-            sat_path, sat_kind = P.find_satellite_path(tmpdir, version, year)
-            @test sat_path == sat_dir
-            @test sat_kind === P.Unzipped
-
-            Q = P.read_satellites(sat_kind, sat_path, q_suffix; n_regions = 1, n_sectors = 1)
-            @test Q == [1.0; 3.0;;]
-
-            zip_year = year + 1
-            q_zip_suffix = "_120secMother_AllCountries_002_TQ-Results_$(zip_year)_0$(version)_Markup001(full).csv"
-            zip_path = joinpath(tmpdir, "GLORIA_SatelliteAccounts_060_$(zip_year).zip")
-            ZipArchives.ZipWriter(zip_path) do w
-                ZipArchives.zip_newfile(w, "nested/20260121$(q_zip_suffix)")
-                write(w, "9.0,10.0\n")
-            end
-
-            sat_zip_path, sat_zip_kind = P.find_satellite_path(tmpdir, version, zip_year)
-            @test sat_zip_path == zip_path
-            @test sat_zip_kind === P.Zipped
-
-            Q_zip = P.read_satellites(sat_zip_kind, sat_zip_path, q_zip_suffix; n_regions = 1, n_sectors = 1)
-            @test Q_zip == [9.0;;]
-
-            @test_throws P.ParserError P.find_satellite_path(tmpdir, version, year + 2)
-
-            # Strict version matching: version 6 must not match a "060"
-            # fixture (the old substring check matched it), and the error
-            # lists the candidates whose version token mismatched
-            err_sat = try
-                P.find_satellite_path(tmpdir, 6, year)
-                nothing
-            catch e
-                e
-            end
-            @test err_sat isa P.ParserError
-            @test occursin("060", err_sat.msg)
+            # 4. Non-existent path throws ParserError
+            @test_throws P.ParserError P.parse_gloria_sut(joinpath(tmpdir, "does_not_exist"), year; version = version)
         end
     end
 
@@ -601,7 +799,7 @@ end
         @test_throws ArgumentError Juliora.load_gloria_cache(wrong_version)
         @test_throws ArgumentError Juliora.load_gloria_cache(joinpath(tmpdir, "missing.jld2"))
         @test_throws ArgumentError Juliora.Gloria(tmpdir)
-        @test_throws ArgumentError Juliora.Gloria(joinpath(tmpdir, "input.csv"), 60, 2019)
+        @test_throws P.ParserError Juliora.Gloria(joinpath(tmpdir, "input.csv"), 60, 2019)
     end
 end
 
@@ -711,12 +909,11 @@ end
     end
 end
 
-@testset "parse_gloria readme labels" begin
+@testset "Gloria readme labels" begin
     function build_mini_gloria(tmpdir, year, version, region_col)
-        ext = P.get_extension(P.BasePrice())
-        t_file = "20260121_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_$(ext).csv"
-        y_file = "20260121_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_$(ext).csv"
-        va_file = "20260121_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_$(ext).csv"
+        t_file = "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"
+        y_file = "20240417_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_Markup001(full).csv"
+        va_file = "20240417_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_Markup001(full).csv"
         sut_dir = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year)")
         mkpath(sut_dir)
         write(joinpath(sut_dir, t_file), "1.0,2.0\n3.0,4.0\n")
@@ -725,8 +922,8 @@ end
 
         sat_dir = joinpath(tmpdir, "GLORIA_Satellite_060_$(year)")
         mkpath(sat_dir)
-        q_suffix = "_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"
-        write(joinpath(sat_dir, "20260121" * q_suffix), "0.1,0.0\n")
+        q_file = "20250101_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"
+        write(joinpath(sat_dir, q_file), "0.1,0.0\n")
 
         readme = joinpath(tmpdir, "GLORIA_ReadMe_0$(version).xlsx")
         XLSX.writetable(
@@ -744,7 +941,7 @@ end
         year = 2020
         version = 60
         build_mini_gloria(tmpdir, year, version, ["R1"])
-        mrio = P.parse_gloria(tmpdir, year; version = version)
+        mrio = Juliora.Gloria(tmpdir, version, year)
         @test mrio isa Juliora.MRIO
         @test size(mrio.T.data) == (1, 1)
     end
@@ -754,7 +951,7 @@ end
         year = 2020
         version = 60
         build_mini_gloria(tmpdir, year, version, Union{String, Missing}["", "R2"])
-        @test_throws P.ParserError P.parse_gloria(tmpdir, year; version = version)
+        @test_throws P.ParserError Juliora.Gloria(tmpdir, version, year)
     end
 end
 
@@ -791,37 +988,40 @@ end
     @test VA_long[1, 5000] == 5000.0
 end
 
-@testset "parse_gloria integration" begin
-    path = "data/GLORIA"
-    if !isdir(path)
-        path = joinpath(dirname(dirname(pathof(Juliora))), "data", "GLORIA")
-    end
-    if !isdir(path)
-        path = "/home/franzs/Schreibtisch/Arbeit/Juliora/data/GLORIA"
+@testset "Gloria real-data integration" begin
+    parent_path = "data/GLORIA"
+    if !isdir(joinpath(parent_path, "2019"))
+        parent_path = joinpath(dirname(dirname(pathof(Juliora))), "data", "GLORIA")
     end
     year = 2019
     version = 60
+    year_path = joinpath(parent_path, string(year))
 
-    mrio = P.parse_gloria(path, year; version = version)
+    if isdir(year_path)
+        @test P.GloriaSource(parent_path; year = year, version = version) ==
+            P.GloriaSource(year_path; year = year, version = version)
 
-    @test mrio isa Juliora.MRIO
-    @test mrio.A isa Juliora.MatrixEntry
-    @test mrio.T isa Juliora.MatrixEntry
-    @test mrio.VA isa Juliora.MatrixEntry
-    @test mrio.FD isa Juliora.MatrixEntry
-    @test mrio.L isa Juliora.LeontiefFactorization
-    @test mrio.X isa Juliora.SeriesEntry
-    @test mrio.env isa Juliora.EnvironmentalExtension
+        mrio = Juliora.Gloria(year_path, version, year)
 
-    # Verify dimensions for 164 regions (1 clean empty country removed -> 163 regions remaining), 120 sectors, 6 fd categories, 6 va categories
-    # The intermediate matrices after constructing symmetric IOT should be (163 * 120) x (163 * 120) = 19560 x 19560
-    @test size(mrio.T.data) == (19560, 19560)
-    @test size(mrio.A.data) == (19560, 19560)
-    @test size(mrio.FD.data) == (19560, 978) # 163 * 6 = 978 final demand columns
-    @test size(mrio.VA.data) == (978, 19560) # 163 * 6 = 978 value added rows
-    @test length(mrio.X.data) == 19560
+        @test mrio isa Juliora.MRIO
+        @test mrio.A isa Juliora.MatrixEntry
+        @test mrio.T isa Juliora.MatrixEntry
+        @test mrio.VA isa Juliora.MatrixEntry
+        @test mrio.FD isa Juliora.MatrixEntry
+        @test mrio.L isa Juliora.LeontiefFactorization
+        @test mrio.X isa Juliora.SeriesEntry
+        @test mrio.env isa Juliora.EnvironmentalExtension
 
-    # Verify EnvironmentalExtension has filled matrices
-    @test size(mrio.env.F.data) == (6130, 19560)
-    @test size(mrio.env.A.data) == (6130, 19560)
+        # Verify dimensions for 164 regions (1 clean empty country removed -> 163 regions remaining), 120 sectors, 6 fd categories, 6 va categories
+        # The intermediate matrices after constructing symmetric IOT should be (163 * 120) x (163 * 120) = 19560 x 19560
+        @test size(mrio.T.data) == (19560, 19560)
+        @test size(mrio.A.data) == (19560, 19560)
+        @test size(mrio.FD.data) == (19560, 978) # 163 * 6 = 978 final demand columns
+        @test size(mrio.VA.data) == (978, 19560) # 163 * 6 = 978 value added rows
+        @test length(mrio.X.data) == 19560
+
+        # Verify EnvironmentalExtension has filled matrices
+        @test size(mrio.env.F.data) == (6130, 19560)
+        @test size(mrio.env.A.data) == (6130, 19560)
+    end
 end
