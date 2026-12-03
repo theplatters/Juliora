@@ -385,6 +385,30 @@ filtered <- gloria$Z |>
   mutate(region_group = "Austria", .dims = 1)
 ```
 
+### Faster R Startup with a PackageCompiler Sysimage
+
+Because each R session starts a fresh Julia process (`using Juliora`), heavy R
+users can reduce startup and first-call latency further by building a custom
+Julia sysimage with
+[PackageCompiler.jl](https://julialang.github.io/PackageCompiler.jl/stable/):
+
+```julia
+using PackageCompiler
+
+create_sysimage(
+    [:Juliora];
+    project = "/path/to/Juliora",
+    sysimage_path = "/path/to/juliora_sysimage.so", # .dylib on macOS, .dll on Windows
+)
+```
+
+Then pass the sysimage to `JuliaConnectoR` via `JULIACONNECTOR_JULIAOPTS` (for
+example in `~/.Renviron` or before your first Juliora call):
+
+```r
+Sys.setenv(JULIACONNECTOR_JULIAOPTS = "--sysimage /path/to/juliora_sysimage.so")
+```
+
 ## Development Commands
 
 Run the Julia test suite:

@@ -1,6 +1,5 @@
-# Tidier.jl Integrations for Juliora
+# TidierData.jl Integrations for Juliora
 
-using Tidier
 using DataFrames
 using Juliora: AbstractMatrixEntry, MatrixEntry, SeriesEntry, LeontiefFactorization
 

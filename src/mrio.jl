@@ -88,6 +88,13 @@ usa_exports = sum_by_country(eora.T; dimension=:rows)
 manufacturing_linkages = filter_rows(eora.A, row -> row.Sector == "Manufacturing")
 ```
 """
+function _read_eora_labels(path::String, cols::Vector{Int}, colnames::Vector{Symbol})
+    csv_file = CSV.File(path; delim = '\t', header = false, select = cols, stringtype = String)
+    df = DataFrame(csv_file)
+    rename!(df, colnames)
+    return df
+end
+
 function Eora(path::String)
     isdir(path) || throw(ArgumentError("Eora database directory does not exist: $path"))
     required_files = ["T.txt", "labels_T.txt", "VA.txt", "labels_VA.txt", "FD.txt", "labels_FD.txt", "Q.txt", "labels_Q.txt"]
@@ -95,24 +102,24 @@ function Eora(path::String)
     isempty(missing_files) || throw(ArgumentError("Eora database directory $path is missing required files: $(join(missing_files, ", "))"))
     # Parallel file reading using Threads.@spawn
     t_task = Threads.@spawn CSV.read(joinpath(path, "T.txt"), Tables.matrix, header = false)
-    t_indices_task = Threads.@spawn @chain read_csv(joinpath(path, "labels_T.txt"), delim = "\t", col_names = false) begin
-        @select(CountryCode = Column2, Industry = Column3, Sector = Column4)
-    end
+    t_indices_task = Threads.@spawn _read_eora_labels(
+        joinpath(path, "labels_T.txt"), [2, 3, 4], [:CountryCode, :Industry, :Sector]
+    )
 
     v_task = Threads.@spawn CSV.read(joinpath(path, "VA.txt"), Tables.matrix, header = false)
-    v_colnames_task = Threads.@spawn @chain read_csv(joinpath(path, "labels_VA.txt"), delim = "\t", col_names = false) begin
-        @select(PrimaryInput = Column2)
-    end
+    v_colnames_task = Threads.@spawn _read_eora_labels(
+        joinpath(path, "labels_VA.txt"), [2], [:PrimaryInput]
+    )
 
     y_task = Threads.@spawn CSV.read(joinpath(path, "FD.txt"), Tables.matrix, header = false)
-    y_indices_task = Threads.@spawn @chain read_csv(joinpath(path, "labels_FD.txt"), delim = "\t", col_names = false) begin
-        @select(CountryCode = Column2, Industry = Column3, Category = Column4)
-    end
+    y_indices_task = Threads.@spawn _read_eora_labels(
+        joinpath(path, "labels_FD.txt"), [2, 3, 4], [:CountryCode, :Industry, :Category]
+    )
 
     q_task = Threads.@spawn CSV.read(joinpath(path, "Q.txt"), Tables.matrix, header = false)
-    q_indices_task = Threads.@spawn @chain read_csv(joinpath(path, "labels_Q.txt"), delim = "\t", col_names = false) begin
-        @select(Stressor = Column1, Source = Column2)
-    end
+    q_indices_task = Threads.@spawn _read_eora_labels(
+        joinpath(path, "labels_Q.txt"), [1, 2], [:Stressor, :Source]
+    )
 
     t_indices = fetch(t_indices_task)
     t_matrix = fetch(t_task)

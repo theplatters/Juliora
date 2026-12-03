@@ -3,7 +3,8 @@ using Juliora
 import Juliora as IO
 using DataFrames
 using LinearAlgebra
-using Tidier
+using Statistics
+using TidierData
 
 # Test groups, selectable by name:
 #

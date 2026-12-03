@@ -1,13 +1,12 @@
 module Juliora
 
-using Tidier
-using TidierFiles
 import TidierData
 using LinearAlgebra
 using DataFrames
 using CSV
 using Statistics
 using Tables
+using PrecompileTools
 
 
 export Eora, Gloria, MRIO, assemble_mrio, parse_gloria_sut, save_gloria_cache, load_gloria_cache, EnvironmentalExtension, groupby, aggregate, filter_rows, filter_cols, drop, drop!
@@ -112,5 +111,72 @@ function make_named_tuple_vector(keys_list::Vector, values_list::Vector)
 end
 
 export make_named_tuple, make_named_tuple_vector
+
+@setup_workload begin
+    tmpdir = mktempdir()
+    try
+        year = 2020
+        version = 60
+        sut_dir = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year)")
+        sat_dir = joinpath(tmpdir, "GLORIA_Satellite_0$(version)_$(year)")
+        mkpath(sut_dir)
+        mkpath(sat_dir)
+
+        t_mat = fill(1.0, 8, 8)
+        t_mat[1, 3] = 10.0
+        t_mat[2, 4] = 10.0
+        t_mat[5, 7] = 10.0
+        t_mat[6, 8] = 10.0
+        t_csv = join([join(t_mat[i, :], ",") for i in 1:8], "\n") * "\n"
+        y_csv = join([join(fill(0.5, 12), ",") for _ in 1:8], "\n") * "\n"
+        va_row = "1.0,1.0,0.0,0.0,1.0,1.0,0.0,0.0"
+        va_csv = va_row * "\n" * va_row * "\n"
+        q_csv = "0.2,0.2,0.0,0.0,0.2,0.2,0.0,0.0\n"
+
+        write(joinpath(sut_dir, "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"), t_csv)
+        write(joinpath(sut_dir, "20240417_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_Markup001(full).csv"), y_csv)
+        write(joinpath(sut_dir, "20240417_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_Markup001(full).csv"), va_csv)
+        write(joinpath(sat_dir, "20250101_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"), q_csv)
+
+        readme_file = joinpath(tmpdir, "GLORIA_ReadMe_0$(version).xlsx")
+        Parser.XLSX.writetable(
+            readme_file, [
+                "Regions" => DataFrame(Region_acronyms = ["R1", "R2"], Region_names = ["Region 1", "Region 2"]),
+                "Sectors" => DataFrame(Sector_names = ["S1", "S2"]),
+                "Value added and final demand" => DataFrame(
+                    Value_added_names = Union{String, Missing}["VA1", missing, missing, missing, missing, missing],
+                    Final_demand_names = ["FD1", "FD2", "FD3", "FD4", "FD5", "FD6"],
+                ),
+                "Satellites" => DataFrame(Sat_indicator = ["CO2"], Sat_head_indicator = ["Air"], Sat_unit = ["kg"]),
+            ]; overwrite = true,
+        )
+        cache_path = joinpath(tmpdir, "precompile_cache.jld2")
+
+        @compile_workload begin
+            Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+                parse_gloria_sut(tmpdir, year; version = version)
+                mrio = Gloria(tmpdir, version, year)
+                assembled = MRIO(; Z = mrio.Z, Y = mrio.Y, VA = mrio.VA)
+                grouped_sym = groupby(mrio.Z, :CountryCode; dims = 1)
+                aggregate(grouped_sym, sum)
+                grouped_vec = groupby(mrio.Z, [:CountryCode]; dims = 1)
+                aggregate(grouped_vec, "sum")
+                aggregate(mrio, [:CountryCode]; dims = 1)
+                aggregate(mrio, [:CountryCode]; dims = 2)
+                solve_leontief(assembled.L, ones(size(assembled.A.data, 1)))
+                countries(mrio)
+                sectors(mrio)
+                stressors(mrio)
+                safe_dataframe(mrio.Z.row_indices)
+                make_named_tuple("CountryCode", "R1")
+                make_named_tuple(["CountryCode", "Sector"], ["R1", "S1"])
+                save_gloria_cache(cache_path, mrio)
+                load_gloria_cache(cache_path)
+            end
+        end
+    finally
+        rm(tmpdir; recursive = true, force = true)
+    end
+end
 
 end # module Juliora
