@@ -146,24 +146,29 @@ function Eora(path::String)
 end
 
 """
-    Gloria(path::String, version::Integer, year::Integer)
+    Gloria(path::String, version::Integer, year::Integer; readme = nothing, country_names::String = "gloria")
 
-Load a complete GLORIA MRIO from a cache, ZIP file, or source directory.
-For `.jld2`/`.jdl2` cache files, `version` and `year` are ignored because
-the cache contains the complete serialized MRIO.
+Load a complete GLORIA MRIO from a `.jld2`/`.jdl2` cache, an unzipped folder
+(year folder or parent folder), or a direct MRIO `.zip` archive. For cache
+files, `version` and `year` are ignored because the cache contains the complete
+serialized MRIO.
+
+When both an unzipped folder and a `.zip` archive exist, the unzipped folder
+wins. Reading from `.zip` archives inflates entries serially; the fast routes
+are unzipping once (memory-mapped folder reads) or using the JLD2 cache via
+[`save_gloria_cache`](@ref).
 """
-function Gloria(path::String, version::Integer, year::Integer)
+function Gloria(
+        path::String,
+        version::Integer,
+        year::Integer;
+        readme::Union{Nothing, AbstractString} = nothing,
+        country_names::String = "gloria",
+    )
     if Parser.is_gloria_cache_path(path)
         return Parser.load_gloria_cache(path)
-    elseif isfile(path)
-        if Parser.is_gloria_zip_path(path)
-            return Parser.parse_gloria(path, year; version = version)
-        end
-        throw(ArgumentError("Unsupported GLORIA file path (expected .zip, .jld2, or .jdl2): $path"))
-    elseif !isdir(path) && !isempty(splitext(path)[2])
-        throw(ArgumentError("Unsupported GLORIA file path (expected .zip, .jld2, or .jdl2): $path"))
     end
-    return Parser.parse_gloria(path, year; version = version)
+    return Parser.parse_gloria(path, year; version = version, readme = readme, country_names = country_names)
 end
 
 """
@@ -216,7 +221,7 @@ factorization, and a real total output vector. Non-square systems get
 `L = nothing` and a zero total output vector (so `A` equals the raw monetary
 flows). The environmental extension is always `nothing`; use
 `environmental_impact` with an explicit `EnvironmentalExtension`, or build via
-`Eora`/`Gloria`/`parse_gloria`, for environmental analysis.
+`Eora`/`Gloria`, for environmental analysis.
 """
 function MRIO(; Z::MatrixEntry, Y::MatrixEntry, VA::MatrixEntry)
     size(Y.data, 1) == size(Z.data, 1) || throw(

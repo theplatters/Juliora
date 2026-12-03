@@ -7,7 +7,8 @@
 Gloria(path, version, year)
 }
 \arguments{
-\item{path}{A character string representing the directory path containing Gloria database files.}
+\item{path}{A character string representing a \code{.jld2}/\code{.jdl2} cache file,
+a GLORIA year folder or its parent folder, or a direct MRIO \code{.zip} archive.}
 
 \item{version}{An integer specifying the Gloria version (e.g. 60).}
 
@@ -17,7 +18,12 @@ Gloria(path, version, year)
 An MRIO object wrapping the Julia MRIO database.
 }
 \description{
-Load and construct complete Gloria MRIO database from a file directory.
+Load and construct a complete GLORIA MRIO database from a
+\code{.jld2}/\code{.jdl2} cache, an unzipped folder (year folder or its parent), or
+a direct MRIO \code{.zip} archive. When both an unzipped folder and a \code{.zip}
+archive exist, the unzipped folder wins. The ZIP path inflates entries
+serially; the fast routes are unzipping once (memory-mapped folder reads)
+or using the JLD2 cache.
 }
 \details{
 Load and construct complete Gloria MRIO database
