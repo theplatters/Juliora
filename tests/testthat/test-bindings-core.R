@@ -347,3 +347,46 @@ test_that("MRIO validates X and requires X for non-square Z", {
   expect_null(m_ser$L)
   expect_equal(as.vector(m_ser$X$data), c(20, 10, 30))
 })
+
+test_that("EnvironmentalExtension exposes F_Y as MatrixEntry when present and NULL when absent", {
+  skip_if_not(is_julia_available(), "Julia environment not available for testing")
+
+  # Loaded MRIO (via Eora) carries F_Y as a MatrixEntry
+  eora_dir <- tempfile("juliora_eora_fy_")
+  dir.create(eora_dir, recursive = TRUE)
+  on.exit(unlink(eora_dir, recursive = TRUE), add = TRUE)
+
+  writeLines(c("1.0,2.0", "3.0,4.0"), file.path(eora_dir, "T.txt"))
+  writeLines("10.0,10.0", file.path(eora_dir, "VA.txt"))
+  writeLines(c("5.0,6.0", "7.0,8.0"), file.path(eora_dir, "FD.txt"))
+  writeLines(c("1\tUSA\tAgr\tPrimary", "2\tCHN\tMan\tSecondary"), file.path(eora_dir, "labels_T.txt"))
+  writeLines("1\tCompensation", file.path(eora_dir, "labels_VA.txt"))
+  writeLines(c("1\tUSA\tHH\tC1", "2\tCHN\tHH\tC2"), file.path(eora_dir, "labels_FD.txt"))
+  writeLines("0.5,0.6", file.path(eora_dir, "Q.txt"))
+  writeLines("1.25,2.5", file.path(eora_dir, "QY.txt"))
+  writeLines("CO2\tFossil", file.path(eora_dir, "labels_Q.txt"))
+
+  loaded <- Eora(eora_dir)
+  expect_s3_class(loaded$env, "EnvironmentalExtension")
+  expect_s3_class(loaded$env$F_Y, "MatrixEntry")
+  expect_equal(dim(loaded$env$F_Y), c(1, 2))
+  expect_equal(as.vector(loaded$env$F_Y$data), c(1.25, 2.5))
+  expect_equal(loaded$env$F_Y$col_indices, loaded$FD$col_indices)
+  expect_equal(loaded$env$F_Y$row_indices, loaded$env$F$row_indices)
+
+  printed_with_fy <- paste(capture.output(print(loaded$env)), collapse = "\n")
+  expect_match(printed_with_fy, "F_Y \\(final-demand direct impacts\\)")
+
+  # EnvironmentalExtension constructed without F_Y exposes NULL and omits F_Y in print
+  env_no_fy_proxy <- JuliaConnectoR::juliaCall(
+    "Juliora.EnvironmentalExtension",
+    loaded$env$F$proxy,
+    loaded$env$A$proxy
+  )
+  env_no_fy <- Juliora:::wrap_julia_object(env_no_fy_proxy)
+  expect_s3_class(env_no_fy, "EnvironmentalExtension")
+  expect_null(env_no_fy$F_Y)
+
+  printed_no_fy <- paste(capture.output(print(env_no_fy)), collapse = "\n")
+  expect_false(grepl("F_Y", printed_no_fy, fixed = TRUE))
+})

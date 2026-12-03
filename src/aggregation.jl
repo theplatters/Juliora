@@ -22,11 +22,13 @@ function aggregate(mrio::MRIO, cols; dims::Int = 1)
         Y_agg = aggregate(groupby(mrio.Y, cols_vec; dims = 1), sum)
         VA_agg = mrio.VA
         F_agg = mrio.env === nothing ? nothing : mrio.env.F
+        F_Y_agg = mrio.env === nothing ? nothing : mrio.env.F_Y
         X_cols = mrio.X
     elseif dims == 2
         Z_agg = aggregate(groupby(mrio.Z, cols_vec; dims = 2), sum)
         VA_agg = aggregate(groupby(mrio.VA, cols_vec; dims = 2), sum)
-        Y_agg = if all(c -> string(c) in names(mrio.Y.col_indices), cols_vec)
+        agg_y_cols = all(c -> string(c) in names(mrio.Y.col_indices), cols_vec)
+        Y_agg = if agg_y_cols
             aggregate(groupby(mrio.Y, cols_vec; dims = 2), sum)
         else
             mrio.Y
@@ -35,6 +37,13 @@ function aggregate(mrio::MRIO, cols; dims::Int = 1)
             nothing
         else
             aggregate(groupby(mrio.env.F, cols_vec; dims = 2), sum)
+        end
+        F_Y_agg = if mrio.env === nothing || mrio.env.F_Y === nothing
+            nothing
+        elseif agg_y_cols
+            aggregate(groupby(mrio.env.F_Y, cols_vec; dims = 2), sum)
+        else
+            mrio.env.F_Y
         end
         X_cols = aggregate(groupby(mrio.X, cols_vec), sum)
     else
@@ -47,6 +56,7 @@ function aggregate(mrio::MRIO, cols; dims::Int = 1)
         Y = Y_agg,
         VA = VA_agg,
         F = F_agg,
+        F_Y = F_Y_agg,
         X = is_square ? nothing : X_cols,
     )
 end

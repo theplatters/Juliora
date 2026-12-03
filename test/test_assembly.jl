@@ -16,6 +16,7 @@
         @test m.A.data ≈ [10.0 / 18.0 2.0 / 28.0; 3.0 / 18.0 15.0 / 28.0]
         @test m.env isa EnvironmentalExtension
         @test m.env.F === f
+        @test m.env.F_Y === nothing
         @test m.env.A.data ≈ [9.0 / 18.0 14.0 / 28.0; 18.0 / 18.0 28.0 / 28.0]
 
         # Lazy L: not factored until used
@@ -83,6 +84,55 @@
         @test m_ser.X.data == [20.0, 10.0, 30.0]
         @test m_ser.X.data !== x_ser.data
         @test m_ser.A.data ≈ [0.5 0.2 0.1; 0.2 0.5 0.2]
+    end
+
+    @testset "final-demand satellite F_Y assembly and validation" begin
+        z = MatrixEntry([10.0 2.0; 3.0 15.0], sec_idx, sec_idx)
+        y = MatrixEntry([5.0 1.0; 2.0 8.0], fd_idx, sec_idx)
+        va = MatrixEntry([2.0 3.0], sec_idx, va_idx)
+        f = MatrixEntry([9.0 14.0; 18.0 28.0], sec_idx, sat_idx)
+        f_y_raw = [1.5 2.5; 3.5 4.5]
+        f_y = MatrixEntry(copy(f_y_raw), fd_idx, sat_idx)
+
+        m = @test_logs assemble_mrio(; Z = z, Y = y, VA = va, F = f, F_Y = f_y)
+        @test m.env isa EnvironmentalExtension
+        @test m.env.F === f
+        @test m.env.F_Y === f_y
+        @test m.env.F_Y.data == f_y_raw
+        @test size(m.env.F_Y.data, 2) == size(m.Y.data, 2)
+        @test m.env.F_Y.col_indices == m.Y.col_indices
+
+        # Zero-output sector does not divide or zero F_Y
+        z_zero = MatrixEntry([10.0 2.0; 0.0 0.0], sec_idx, sec_idx)
+        y_zero = MatrixEntry([5.0 3.0; 0.0 0.0], fd_idx, sec_idx)
+        m_zero = @test_logs (:warn, r"1 of 2 sectors have zero total output") assemble_mrio(;
+            Z = z_zero, Y = y_zero, VA = va, F = f, F_Y = f_y
+        )
+        @test m_zero.env.F_Y === f_y
+        @test m_zero.env.F_Y.data == f_y_raw
+
+        # Error: F_Y without F
+        @test_throws ArgumentError assemble_mrio(; Z = z, Y = y, VA = va, F_Y = f_y)
+
+        # Error: stressor row-count mismatch with F
+        f_y_bad_rows = MatrixEntry([1.0 2.0], fd_idx, DataFrame(Stressor = ["CO2"], Source = ["Fossil"]))
+        @test_throws DimensionMismatch assemble_mrio(; Z = z, Y = y, VA = va, F = f, F_Y = f_y_bad_rows)
+
+        # Error: stressor label mismatch with F
+        sat_swapped = DataFrame(Stressor = ["Water", "CO2"], Source = ["Fresh", "Fossil"])
+        f_y_bad_labels = MatrixEntry(copy(f_y_raw), fd_idx, sat_swapped)
+        @test_throws ArgumentError assemble_mrio(; Z = z, Y = y, VA = va, F = f, F_Y = f_y_bad_labels)
+
+        # Error: column-count mismatch with Y
+        f_y_bad_cols = MatrixEntry(
+            [1.0 2.0 3.0; 4.0 5.0 6.0],
+            DataFrame(CountryCode = ["USA", "CHN", "DEU"]),
+            sat_idx,
+        )
+        @test_throws DimensionMismatch assemble_mrio(; Z = z, Y = y, VA = va, F = f, F_Y = f_y_bad_cols)
+
+        # Invalid type for F_Y
+        @test_throws MethodError assemble_mrio(; Z = z, Y = y, VA = va, F = f, F_Y = "bad")
     end
 
     @testset "dimension validation" begin
@@ -164,6 +214,8 @@
         @test (@inferred Juliora._resolve_total_output!([18, 28], z, y, nothing)) isa SeriesEntry{Vector{Float64}}
         @test (@inferred Juliora._assemble_env!(nothing, x_f64, nothing)) === nothing
         @test (@inferred Juliora._assemble_env!(f, x_f64, nothing)) isa EnvironmentalExtension
+        f_y_inf = MatrixEntry([1.0 2.0; 3.0 4.0], fd_idx, sat_idx)
+        @test (@inferred Juliora._assemble_env!(f, x_f64, nothing, f_y_inf)) isa EnvironmentalExtension
 
         @test_throws MethodError assemble_mrio(; Z = z, Y = y, VA = va, F = "bad")
         @test_throws MethodError assemble_mrio(; Z = z, Y = y, VA = va, X = "bad")

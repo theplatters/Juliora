@@ -95,6 +95,19 @@ using XLSX
             @test_throws ArgumentError P.q_layout(-1, 2, 2)
             @test_throws ArgumentError P.q_layout(4, 2, -1)
         end
+
+        @testset "yq_layout" begin
+            yql = @inferred P.yq_layout(3, 2, 6)
+            @test yql isa P.TableLayout{1}
+            @test yql.nrows == 3
+            @test yql.ncols == 12
+            @test yql.row_dest == Int32[1, 1, 1]
+            @test yql.row_local == Int32[1, 2, 3]
+            @test yql.col_local[1] == Int32.(1:12)
+            @test_throws ArgumentError P.yq_layout(-1, 2, 6)
+            @test_throws ArgumentError P.yq_layout(3, -1, 6)
+            @test_throws ArgumentError P.yq_layout(3, 2, -1)
+        end
     end
 
     @testset "scan_table! direct" begin
@@ -386,6 +399,41 @@ using XLSX
         @test_throws ArgumentError P.parse(P.QFile(), bytes; n_regions = 1, n_sectors = -1)
     end
 
+    @testset "parse YQFile" begin
+        csv_str = "1.0,2.0,3.0,4.0\n5.0,6.0,7.0,8.0\n"
+        bytes = Vector{UInt8}(csv_str)
+        YQ = @inferred P.parse(P.YQFile(), bytes; n_regions = 2, n_fd = 2)
+        @test YQ isa Matrix{Float64}
+        @test YQ == [1.0 2.0 3.0 4.0; 5.0 6.0 7.0 8.0]
+
+        # Delimiter variants
+        bytes_alt = Vector{UInt8}("1.0;2.0;3.0;4.0\r\n5.0;6.0;7.0;8.0\r\n")
+        @test (@inferred P.parse(P.YQFile(), bytes_alt; delim = ';', n_regions = 2, n_fd = 2)) == YQ
+
+        # Empty input, BOM, empty fields, trailing delimiters, lenient tokens
+        @test size(@inferred P.parse(P.YQFile(), UInt8[]; n_regions = 0, n_fd = 6)) == (0, 0)
+        bom = UInt8[0xef, 0xbb, 0xbf]
+        @test P.parse(P.YQFile(), vcat(bom, Vector{UInt8}("1.5,\nbad,2.5,\n")); n_regions = 1, n_fd = 2) == [1.5 0.0; 0.0 2.5]
+
+        # Wrong column count throws ParserError naming file with expected/actual counts
+        err_yq_cols = try
+            P.parse(P.YQFile(), Vector{UInt8}("1.0,2.0,3.0\n4.0,5.0,6.0\n"); n_regions = 2, n_fd = 2, fname = "YQ66")
+            nothing
+        catch err
+            err
+        end
+        @test err_yq_cols isa P.ParserError
+        @test occursin("YQ66", err_yq_cols.msg)
+        @test occursin("4", err_yq_cols.msg)
+        @test occursin("3", err_yq_cols.msg)
+
+        # Short/long subsequent rows and negative dimensions
+        @test_throws P.ParserError P.parse(P.YQFile(), Vector{UInt8}("1.5,2.0\n2.5\n"); n_regions = 1, n_fd = 2)
+        @test_throws P.ParserError P.parse(P.YQFile(), Vector{UInt8}("1.5,2.0\n2.5,3.0,3.5\n"); n_regions = 1, n_fd = 2)
+        @test_throws ArgumentError P.parse(P.YQFile(), bytes; n_regions = -1, n_fd = 2)
+        @test_throws ArgumentError P.parse(P.YQFile(), bytes; n_regions = 2, n_fd = -1)
+    end
+
     @testset "BOM handling" begin
         bom = UInt8[0xef, 0xbb, 0xbf]
         plain_va = UInt8.(collect("6.0,0.0\n7.0,0.0\n"))
@@ -448,6 +496,9 @@ using XLSX
 
         bytes_q = UInt8.(collect("1.0,0.0\n2.0,0.0\n"))
         @test (@inferred P.parse(P.QFile(), bytes_q; n_regions = 1, n_sectors = 1)) isa Matrix{Float64}
+
+        bytes_yq = UInt8.(collect("1.0,2.0,3.0,4.0,5.0,6.0\n"))
+        @test (@inferred P.parse(P.YQFile(), bytes_yq; n_regions = 1, n_fd = 6)) isa Matrix{Float64}
     end
 
     @testset "GloriaSource" begin
@@ -485,12 +536,14 @@ using XLSX
         y_payload = "0.0,0.0,0.0,0.0,0.0,0.0\n5.0,5.0,5.0,5.0,5.0,5.0\n"
         v_payload = "6.0,0.0\n7.0,0.0\n"
         q_payload = "0.25,0.0\n"
+        yq_payload = "0.1,0.2,0.3,0.4,0.5,0.6\n"
 
         # Non-hardcoded release prefixes (different dates for MRIO vs satellites)
         t_name = "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"
         y_name = "20240417_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_Markup001(full).csv"
         v_name = "20240417_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_Markup001(full).csv"
         q_name = "20250901_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"
+        yq_name = "20250901_120secMother_AllCountries_002_YQ-Results_$(year)_0$(version)_Markup001(full).csv"
 
         # 1. Year folder, parent folder, direct ZIP, and identical bytes across both readers
         mktempdir() do parent_dir
@@ -513,6 +566,8 @@ using XLSX
             ZipArchives.ZipWriter(sat_zip) do w
                 ZipArchives.zip_newfile(w, "nested/" * q_name)
                 write(w, q_payload)
+                ZipArchives.zip_newfile(w, "nested/" * yq_name)
+                write(w, yq_payload)
             end
 
             src_year_zip = @inferred P.GloriaSource(year_dir; year = year, version = version)
@@ -527,11 +582,12 @@ using XLSX
             @test src_year_zip.satellites.kind === P.GLORIA_ZIP
             @test (@inferred P.readme_path(src_year_zip)) == abspath(readme_file)
 
-            zip_bytes = Dict(k => (@inferred P.entry_bytes(src_year_zip, k)) for k in (:T, :Y, :VA, :Q))
+            zip_bytes = Dict(k => (@inferred P.entry_bytes(src_year_zip, k)) for k in (:T, :Y, :VA, :Q, :YQ))
             @test zip_bytes[:T] == Vector{UInt8}(t_payload)
             @test zip_bytes[:Y] == Vector{UInt8}(y_payload)
             @test zip_bytes[:VA] == Vector{UInt8}(v_payload)
             @test zip_bytes[:Q] == Vector{UInt8}(q_payload)
+            @test zip_bytes[:YQ] == Vector{UInt8}(yq_payload)
             @test_throws ArgumentError P.entry_bytes(src_year_zip, :X)
 
             # Now add unzipped folders alongside the ZIPs: unzipped folder wins for both MRIO and satellites
@@ -544,6 +600,7 @@ using XLSX
             sat_dir = joinpath(year_dir, "GLORIA_SatelliteAccounts_0$(version)_$(year)")
             mkpath(sat_dir)
             write(joinpath(sat_dir, q_name), q_payload)
+            write(joinpath(sat_dir, yq_name), yq_payload)
 
             src_year_dir = P.GloriaSource(year_dir; year = year, version = version)
             src_parent_dir = P.GloriaSource(parent_dir; year = year, version = version)
@@ -552,7 +609,7 @@ using XLSX
             @test src_year_dir.satellites.kind === P.GLORIA_DIR
 
             # entry_bytes returns identical bytes from both readers
-            for kind in (:T, :Y, :VA, :Q)
+            for kind in (:T, :Y, :VA, :Q, :YQ)
                 @test (@inferred P.entry_bytes(src_year_dir, kind)) == zip_bytes[kind]
             end
 
@@ -884,13 +941,17 @@ using XLSX
             10.0 20.0 30.0 40.0;
             1.0 2.0 3.0 4.0
         ]
+        YQ_SUT = [
+            0.5 1.5 2.5 3.5;
+            4.5 5.5 6.5 7.5
+        ]
         sat_df = DataFrame(Stressor = ["CO2", "Water"], Source = ["Air", "Fresh"], Unit = ["kg", "m3"])
 
         iot = @test_logs P.sut_to_iot!(
-            Diagonal(g), copy(U), copy(Y), copy(VA), copy(Q_SUT),
+            Diagonal(g), copy(U), copy(Y), copy(VA), copy(Q_SUT), copy(YQ_SUT),
             regions, sectors, va_cats, fd_cats, sat_df,
         )
-        res = @test_logs Juliora.assemble_mrio!(; Z = iot.Z, Y = iot.Y, VA = iot.VA, F = iot.F)
+        res = @test_logs Juliora.assemble_mrio!(; Z = iot.Z, Y = iot.Y, VA = iot.VA, F = iot.F, F_Y = iot.F_Y)
         @test res isa Juliora.MRIO
         @test size(res.T.data) == (4, 4)
         @test size(res.A.data) == (4, 4)
@@ -898,6 +959,11 @@ using XLSX
         @test size(res.VA.data) == (4, 4)
         @test size(res.env.F.data) == (2, 4)
         @test size(res.env.A.data) == (2, 4)
+        @test res.env.F_Y isa Juliora.MatrixEntry
+        @test size(res.env.F_Y.data) == (2, 4)
+        @test res.env.F_Y.data == YQ_SUT
+        @test res.env.F_Y.col_indices == res.FD.col_indices
+        @test res.env.F_Y.row_indices == sat_df
         @test res.env.F.row_indices == sat_df
         @test res.X.data ≈ [1.5, 1.5, 1.5, 1.5]
         @test res.A.data ≈ U ./ res.X.data'
@@ -914,26 +980,32 @@ using XLSX
             Float64[],
             Matrix{Float64}(undef, 0, 0), Matrix{Float64}(undef, 0, 0),
             Matrix{Float64}(undef, 0, 0), Matrix{Float64}(undef, 0, 0),
+            Matrix{Float64}(undef, 0, 0),
             String[], String[], String[], String[], empty_sat_df,
         )
         res_empty = Juliora.assemble_mrio!(;
-            Z = iot_empty.Z, Y = iot_empty.Y, VA = iot_empty.VA, F = iot_empty.F,
+            Z = iot_empty.Z, Y = iot_empty.Y, VA = iot_empty.VA, F = iot_empty.F, F_Y = iot_empty.F_Y,
         )
         @test res_empty isa Juliora.MRIO
         @test size(res_empty.T.data) == (0, 0)
         @test size(res_empty.env.F.data) == (0, 0)
+        @test size(res_empty.env.F_Y.data) == (0, 0)
 
         # 3. Validation of g (length, non-negative) and matrix dimensions
         @test_throws DimensionMismatch P.sut_to_iot!(
-            [1.0, 2.0], copy(U), copy(Y), copy(VA), copy(Q_SUT),
+            [1.0, 2.0], copy(U), copy(Y), copy(VA), copy(Q_SUT), copy(YQ_SUT),
             regions, sectors, va_cats, fd_cats, sat_df,
         )
         @test_throws ArgumentError P.sut_to_iot!(
-            [1.0, -0.5, 3.0, 4.0], copy(U), copy(Y), copy(VA), copy(Q_SUT),
+            [1.0, -0.5, 3.0, 4.0], copy(U), copy(Y), copy(VA), copy(Q_SUT), copy(YQ_SUT),
             regions, sectors, va_cats, fd_cats, sat_df,
         )
         @test_throws DimensionMismatch P.sut_to_iot!(
-            g, zeros(3, 3), copy(Y), copy(VA), copy(Q_SUT),
+            g, zeros(3, 3), copy(Y), copy(VA), copy(Q_SUT), copy(YQ_SUT),
+            regions, sectors, va_cats, fd_cats, sat_df,
+        )
+        @test_throws DimensionMismatch P.sut_to_iot!(
+            g, copy(U), copy(Y), copy(VA), copy(Q_SUT), zeros(2, 3),
             regions, sectors, va_cats, fd_cats, sat_df,
         )
 
@@ -947,30 +1019,36 @@ using XLSX
         VA3 = zeros(6, 6)
         VA3[1, 1] = 2.0; VA3[2, 2] = 2.0; VA3[5, 5] = 2.0; VA3[6, 6] = 2.0
         Q3 = [10.0 20.0 99.0 99.0 30.0 40.0; 1.0 2.0 9.0 9.0 3.0 4.0]
+        YQ3 = [0.5 1.5 99.0 99.0 2.5 3.5; 4.5 5.5 88.0 88.0 6.5 7.5]
 
         iot3 = @test_logs P.sut_to_iot!(
-            g3, U3, Y3, VA3, Q3,
+            g3, U3, Y3, VA3, Q3, YQ3,
             regions3, sectors, va_cats, fd_cats, sat_df,
         )
-        m3 = @test_logs Juliora.assemble_mrio!(; Z = iot3.Z, Y = iot3.Y, VA = iot3.VA, F = iot3.F)
+        m3 = @test_logs Juliora.assemble_mrio!(; Z = iot3.Z, Y = iot3.Y, VA = iot3.VA, F = iot3.F, F_Y = iot3.F_Y)
         @test Juliora.countries(m3) == ["USA", "CHN"]
         @test size(m3.T.data) == (4, 4)
         @test size(m3.FD.data) == (4, 4)
         @test size(m3.VA.data) == (4, 4)
         @test size(m3.env.F.data) == (2, 4)
         @test m3.env.F.data == Q_SUT
+        @test size(m3.env.F_Y.data) == (2, 4)
+        @test m3.env.F_Y.data == YQ_SUT
+        @test m3.env.F_Y.col_indices == m3.FD.col_indices
 
         # Region with g == 0 but non-zero U row/col is NOT dropped; its columns are zeroed with one warning
         U_nonempty = copy(U3)
         U_nonempty[1, 3] = 0.25 # non-zero entry in DYE's column -> DYE not empty
         iot_ne = @test_logs (:warn, r"2 of 6 industries in non-empty regions have zero supply") P.sut_to_iot!(
-            g3, U_nonempty, copy(Y3), copy(VA3), copy(Q3),
+            g3, U_nonempty, copy(Y3), copy(VA3), copy(Q3), copy(YQ3),
             regions3, sectors, va_cats, fd_cats, sat_df,
         )
         @test Juliora.countries(iot_ne.Z) == ["USA", "DYE", "CHN"]
         @test all(iszero, iot_ne.Z.data[:, 3:4])
         @test all(iszero, iot_ne.VA.data[:, 3:4])
         @test all(iszero, iot_ne.F.data[:, 3:4])
+        # Zero-supply industry zeroing does NOT apply to YQ / F_Y
+        @test iot_ne.F_Y.data == YQ3
 
         # 5. Zero-supply industry in a non-empty region -> zeroes Z/VA/F column with one warning,
         # and downstream assemble_mrio! zeroes A/env.A columns for any zero-output sector with one warning
@@ -989,21 +1067,24 @@ using XLSX
         ]
         VA_zs = copy(VA)
         Q_zs = copy(Q_SUT)
+        YQ_zs = copy(YQ_SUT)
 
         iot_zs = @test_logs (:warn, r"1 of 4 industries in non-empty regions have zero supply") P.sut_to_iot!(
-            g_zs, U_zs, Y_zs, VA_zs, Q_zs,
+            g_zs, U_zs, Y_zs, VA_zs, Q_zs, YQ_zs,
             regions, sectors, va_cats, fd_cats, sat_df,
         )
         @test iot_zs.Z.data[:, 2] == zeros(4)
         @test iot_zs.VA.data[:, 2] == zeros(4)
         @test iot_zs.F.data[:, 2] == zeros(2)
+        @test iot_zs.F_Y.data == YQ_SUT
 
         m_zs = @test_logs (:warn, r"1 of 4 sectors have zero total output") Juliora.assemble_mrio!(;
-            Z = iot_zs.Z, Y = iot_zs.Y, VA = iot_zs.VA, F = iot_zs.F,
+            Z = iot_zs.Z, Y = iot_zs.Y, VA = iot_zs.VA, F = iot_zs.F, F_Y = iot_zs.F_Y,
         )
         @test m_zs.X.data == [1.5, 0.0, 1.5, 1.5]
         @test m_zs.A.data[:, 2] == zeros(4)
         @test m_zs.env.A.data[:, 2] == zeros(2)
+        @test m_zs.env.F_Y.data == YQ_SUT
         @test !any(isnan, m_zs.A.data)
         @test !any(isnan, m_zs.env.A.data)
     end
@@ -1020,7 +1101,8 @@ end
     Y_entry = Juliora.MatrixEntry([1.0;;], fd_indices, indices)
     VA_entry = Juliora.MatrixEntry([2.0;;], indices, va_indices)
     F_entry = Juliora.MatrixEntry([3.0;;], indices, sat_indices)
-    mrio = Juliora.assemble_mrio(; Z = Z_entry, Y = Y_entry, VA = VA_entry, F = F_entry)
+    F_Y_entry = Juliora.MatrixEntry([4.5;;], fd_indices, sat_indices)
+    mrio = Juliora.assemble_mrio(; Z = Z_entry, Y = Y_entry, VA = VA_entry, F = F_entry, F_Y = F_Y_entry)
     # Materialize L and its inverse before saving to verify L is never written to cache.
     @test Juliora.solve_leontief(mrio.L, [1.0]) ≈ [1.2]
     _ = mrio.L.data
@@ -1031,10 +1113,10 @@ end
         cache = joinpath(tmpdir, "nested", "mrio.jld2")
         @test Juliora.save_gloria_cache(cache, mrio) == cache
 
-        # Verify v2 schema on disk and that L is never stored
+        # Verify v3 schema on disk and that L is never stored
         JLD2.jldopen(cache, "r") do file
             @test file["schema"] == P.GLORIA_CACHE_SCHEMA
-            @test file["schema_version"] == 2
+            @test file["schema_version"] == 3
             @test !haskey(file, "L")
             @test !haskey(file, "mrio")
             @test all(k -> haskey(file, k), ("A", "T", "VA", "FD", "X", "env"))
@@ -1049,6 +1131,10 @@ end
         @test loaded.X.data == mrio.X.data
         @test loaded.env.F.data == mrio.env.F.data
         @test loaded.env.A.data == mrio.env.A.data
+        @test loaded.env.F_Y isa Juliora.MatrixEntry
+        @test loaded.env.F_Y.data == mrio.env.F_Y.data
+        @test loaded.env.F_Y.col_indices == mrio.env.F_Y.col_indices
+        @test loaded.env.F_Y.row_indices == mrio.env.F_Y.row_indices
         @test loaded.T.row_indices == mrio.T.row_indices
         @test haskey(loaded.T.row_lookup, (CountryCode = "AAA", Sector = "test"))
         # Loaded L must be lazy (not factored until first use)
@@ -1101,20 +1187,20 @@ end
         wrong_schema = joinpath(tmpdir, "wrong.jld2")
         JLD2.jldopen(wrong_schema, "w") do file
             file["schema"] = "other"
-            file["schema_version"] = 2
+            file["schema_version"] = 3
             file["mrio"] = 1
         end
         @test_throws ArgumentError Juliora.load_gloria_cache(wrong_schema)
         missing_fields = joinpath(tmpdir, "missing_fields.jld2")
         JLD2.jldopen(missing_fields, "w") do file
             file["schema"] = "Juliora.GLORIA.MRIO"
-            file["schema_version"] = 2
+            file["schema_version"] = 3
         end
         @test_throws ArgumentError Juliora.load_gloria_cache(missing_fields)
         wrong_type = joinpath(tmpdir, "wrong_type.jld2")
         JLD2.jldopen(wrong_type, "w") do file
             file["schema"] = "Juliora.GLORIA.MRIO"
-            file["schema_version"] = 2
+            file["schema_version"] = 3
             file["A"] = 1
             file["T"] = mrio.T
             file["VA"] = mrio.VA
@@ -1123,22 +1209,24 @@ end
             file["env"] = nothing
         end
         @test_throws ArgumentError Juliora.load_gloria_cache(wrong_type)
-        # Version-1 cache is rejected with the stale/re-parse error (not migrated)
-        v1_cache = joinpath(tmpdir, "v1_cache.jld2")
-        JLD2.jldopen(v1_cache, "w") do file
-            file["schema"] = "Juliora.GLORIA.MRIO"
-            file["schema_version"] = 1
-            file["mrio"] = mrio
+        # Version-1 and version-2 caches are rejected with the stale/re-parse error (not migrated)
+        for stale_ver in (1, 2)
+            stale_cache = joinpath(tmpdir, "v$(stale_ver)_cache.jld2")
+            JLD2.jldopen(stale_cache, "w") do file
+                file["schema"] = "Juliora.GLORIA.MRIO"
+                file["schema_version"] = stale_ver
+                file["mrio"] = mrio
+            end
+            stale_err = try
+                Juliora.load_gloria_cache(stale_cache)
+                nothing
+            catch err
+                err
+            end
+            @test stale_err isa ArgumentError
+            @test occursin("stale or incompatible", stale_err.msg)
+            @test occursin("re-parse", stale_err.msg)
         end
-        v1_err = try
-            Juliora.load_gloria_cache(v1_cache)
-            nothing
-        catch err
-            err
-        end
-        @test v1_err isa ArgumentError
-        @test occursin("stale or incompatible", v1_err.msg)
-        @test occursin("re-parse", v1_err.msg)
 
         wrong_version = joinpath(tmpdir, "wrong_version.jld2")
         JLD2.jldopen(wrong_version, "w") do file
@@ -1266,7 +1354,11 @@ end
 end
 
 @testset "Gloria readme labels" begin
-    function build_mini_gloria(tmpdir, year, version, region_col)
+    function build_mini_gloria(
+            tmpdir, year, version, region_col;
+            write_yq::Bool = true,
+            yq_payload::String = "0.1,0.2,0.3,0.4,0.5,0.6\n",
+        )
         t_file = "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"
         y_file = "20240417_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_Markup001(full).csv"
         va_file = "20240417_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_Markup001(full).csv"
@@ -1280,6 +1372,10 @@ end
         mkpath(sat_dir)
         q_file = "20250101_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"
         write(joinpath(sat_dir, q_file), "0.1,0.0\n")
+        if write_yq
+            yq_file = "20250101_120secMother_AllCountries_002_YQ-Results_$(year)_0$(version)_Markup001(full).csv"
+            write(joinpath(sat_dir, yq_file), yq_payload)
+        end
 
         readme = joinpath(tmpdir, "GLORIA_ReadMe_0$(version).xlsx")
         XLSX.writetable(
@@ -1300,6 +1396,91 @@ end
         mrio = Juliora.Gloria(tmpdir, version, year)
         @test mrio isa Juliora.MRIO
         @test size(mrio.T.data) == (1, 1)
+        @test mrio.env.F_Y isa Juliora.MatrixEntry
+        @test size(mrio.env.F_Y.data) == (1, 6)
+        @test mrio.env.F_Y.data == [0.1 0.2 0.3 0.4 0.5 0.6]
+        @test mrio.env.F_Y.col_indices == mrio.Y.col_indices
+        @test mrio.env.F_Y.row_indices == mrio.env.F.row_indices
+    end
+
+    # Missing YQ file throws ParserError
+    mktempdir() do tmpdir
+        year = 2020
+        version = 60
+        build_mini_gloria(tmpdir, year, version, ["R1"]; write_yq = false)
+        @test_throws P.ParserError Juliora.Gloria(tmpdir, version, year)
+    end
+
+    # Wrong YQ column count throws ParserError naming the YQ file with expected/actual counts
+    mktempdir() do tmpdir
+        year = 2020
+        version = 60
+        build_mini_gloria(tmpdir, year, version, ["R1"]; yq_payload = "0.1,0.2,0.3\n")
+        err_cols = try
+            Juliora.Gloria(tmpdir, version, year)
+            nothing
+        catch e
+            e
+        end
+        @test err_cols isa P.ParserError
+        @test occursin("YQ-Results", err_cols.msg)
+        @test occursin("6", err_cols.msg)
+        @test occursin("3", err_cols.msg)
+    end
+
+    # Wrong YQ row count throws ParserError
+    mktempdir() do tmpdir
+        year = 2020
+        version = 60
+        build_mini_gloria(tmpdir, year, version, ["R1"]; yq_payload = "0.1,0.2,0.3,0.4,0.5,0.6\n1.1,1.2,1.3,1.4,1.5,1.6\n")
+        @test_throws P.ParserError Juliora.Gloria(tmpdir, version, year)
+    end
+
+    # End-to-end empty-region dropping also drops that region's columns from env.F_Y
+    mktempdir() do tmpdir
+        year = 2020
+        version = 60
+        t_file = "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"
+        y_file = "20240417_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_Markup001(full).csv"
+        va_file = "20240417_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_Markup001(full).csv"
+        sut_dir = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year)")
+        mkpath(sut_dir)
+        # 2 regions x 1 sector => 4x4 T; R2 is completely empty (g=0, U=0)
+        write(joinpath(sut_dir, t_file), "0,2,0,0\n1,0,0,0\n0,0,0,0\n0,0,0,0\n")
+        write(
+            joinpath(sut_dir, y_file),
+            "0,0,0,0,0,0,0,0,0,0,0,0\n" *
+                "1,1,1,1,1,1,0,0,0,0,0,0\n" *
+                "0,0,0,0,0,0,0,0,0,0,0,0\n" *
+                "0,0,0,0,0,0,0,0,0,0,0,0\n",
+        )
+        write(joinpath(sut_dir, va_file), "1,0,0,0\n0,0,0,0\n")
+
+        sat_dir = joinpath(tmpdir, "GLORIA_Satellite_060_$(year)")
+        mkpath(sat_dir)
+        q_file = "20250101_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"
+        yq_file = "20250101_120secMother_AllCountries_002_YQ-Results_$(year)_0$(version)_Markup001(full).csv"
+        write(joinpath(sat_dir, q_file), "0.5,0,9.9,0\n")
+        write(joinpath(sat_dir, yq_file), "1,2,3,4,5,6,99,99,99,99,99,99\n")
+
+        readme = joinpath(tmpdir, "GLORIA_ReadMe_0$(version).xlsx")
+        XLSX.writetable(
+            readme, [
+                "Regions" => DataFrame(Region_acronyms = ["R1", "R2"], Region_names = ["Region 1", "Region 2"]),
+                "Sectors" => DataFrame(Sector_names = ["S1"]),
+                "Value added and final demand" => DataFrame(
+                    Value_added_names = Union{String, Missing}["VA1", missing, missing, missing, missing, missing],
+                    Final_demand_names = ["FD1", "FD2", "FD3", "FD4", "FD5", "FD6"],
+                ),
+                "Satellites" => DataFrame(Sat_indicator = ["CO2"], Sat_head_indicator = ["Air"], Sat_unit = ["kg"]),
+            ]; overwrite = true,
+        )
+
+        mrio = Juliora.Gloria(tmpdir, version, year)
+        @test Juliora.countries(mrio) == ["R1"]
+        @test size(mrio.env.F_Y.data) == (1, 6)
+        @test mrio.env.F_Y.data == [1.0 2.0 3.0 4.0 5.0 6.0]
+        @test mrio.env.F_Y.col_indices == mrio.Y.col_indices
     end
 
     # A blank readme cell throws instead of silently shifting labels
@@ -1327,7 +1508,9 @@ end
         sat_dir = joinpath(tmpdir, "GLORIA_Satellite_060_$(year)")
         mkpath(sat_dir)
         q_file = "20250101_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"
+        yq_file = "20250101_120secMother_AllCountries_002_YQ-Results_$(year)_0$(version)_Markup001(full).csv"
         write(joinpath(sat_dir, q_file), "0.1,0.2,0,0\n")
+        write(joinpath(sat_dir, yq_file), "0.1,0.2,0.3,0.4,0.5,0.6\n")
 
         readme = joinpath(tmpdir, "GLORIA_ReadMe_0$(version).xlsx")
         XLSX.writetable(

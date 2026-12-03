@@ -3,9 +3,9 @@ GLORIA data source resolution and folder/ZIP entry readers.
 
 `GloriaSource(path; year, version, readme = nothing)` resolves the MRIO
 container, satellite container, and Excel readme once into a plain value with
-no open file handles. `entry_bytes(src, kind)` reads `:T`, `:Y`, `:VA`, or `:Q`
-on demand by opening, reading (mmap for unzipped folders, serial inflate for
-ZIP archives), and closing on each call.
+no open file handles. `entry_bytes(src, kind)` reads `:T`, `:Y`, `:VA`, `:Q`,
+or `:YQ` on demand by opening, reading (mmap for unzipped folders, serial
+inflate for ZIP archives), and closing on each call.
 """
 
 @enum GloriaContainerKind::UInt8 begin
@@ -75,8 +75,10 @@ function _entry_suffix(kind::Symbol, year::Integer, version::Integer)::String
         "V-Results"
     elseif kind === :Q
         "TQ-Results"
+    elseif kind === :YQ
+        "YQ-Results"
     else
-        throw(ArgumentError("Unsupported GLORIA entry kind: $kind (expected :T, :Y, :VA, or :Q)"))
+        throw(ArgumentError("Unsupported GLORIA entry kind: $kind (expected :T, :Y, :VA, :Q, or :YQ)"))
     end
     return "$(prefix)_$(year)_0$(version)_Markup001(full).csv"
 end
@@ -351,7 +353,7 @@ end
 """
     entry_bytes(src::GloriaSource, kind::Symbol) -> Vector{UInt8}
 
-Read the raw CSV bytes for `kind ∈ (:T, :Y, :VA, :Q)` from `src`.
+Read the raw CSV bytes for `kind ∈ (:T, :Y, :VA, :Q, :YQ)` from `src`.
 
 Opens, reads, and closes on each call: uses `Mmap.mmap` for unzipped folders
 and a serial inflate via `ZipArchives` for ZIP archives.
@@ -360,7 +362,7 @@ function entry_bytes(src::GloriaSource, kind::Symbol)::Vector{UInt8}
     suffix = _entry_suffix(kind, src.year, src.version)
     if kind === :T || kind === :Y || kind === :VA
         return _read_container_entry(src.mrio, suffix)
-    else # :Q (other kinds rejected in _entry_suffix)
+    else # :Q or :YQ (other kinds rejected in _entry_suffix)
         src.satellites === nothing &&
             throw(ParserError("Satellite container is not available on this GloriaSource"))
         return _read_container_entry(src.satellites, suffix)

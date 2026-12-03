@@ -275,3 +275,85 @@ end
     gm = IO.groupby(z, :CountryCode; dims = 1)
     @test size(IO.aggregate(gm, maximum).data) == (2, 4)
 end
+
+@testset "MRIO Aggregation with Final-Demand Satellite F_Y" begin
+    sector_indices = DataFrame(
+        CountryCode = ["USA", "USA", "CHN", "CHN"],
+        Sector = ["Primary", "Secondary", "Primary", "Secondary"],
+    )
+    fd_indices = DataFrame(
+        CountryCode = ["USA", "USA", "CHN", "CHN"],
+        Category = ["Households", "Government", "Households", "Government"],
+    )
+    va_indices = DataFrame(Category = ["Compensation", "Taxes"])
+    sat_indices = DataFrame(Stressor = ["CO2", "Water"], Source = ["Fossil", "Fresh"])
+
+    z = IO.MatrixEntry(
+        [
+            10.0 2.0 3.0 1.0;
+            1.0 15.0 2.0 4.0;
+            4.0 1.0 12.0 3.0;
+            2.0 3.0 1.0 18.0
+        ],
+        sector_indices,
+        sector_indices,
+    )
+    y = IO.MatrixEntry(
+        [
+            5.0 2.0 1.0 0.5;
+            2.0 1.0 8.0 2.0;
+            1.0 0.5 3.0 1.5;
+            4.0 1.5 6.0 2.5
+        ],
+        fd_indices,
+        sector_indices,
+    )
+    va = IO.MatrixEntry(
+        [2.0 3.0 1.0 4.0; 1.0 1.0 2.0 2.0],
+        sector_indices,
+        va_indices,
+    )
+    f = IO.MatrixEntry(
+        [1.0 2.0 3.0 4.0; 5.0 6.0 7.0 8.0],
+        sector_indices,
+        sat_indices,
+    )
+    f_y = IO.MatrixEntry(
+        [0.5 1.5 2.0 3.0; 10.0 20.0 30.0 40.0],
+        fd_indices,
+        sat_indices,
+    )
+
+    mrio = assemble_mrio(; Z = z, Y = y, VA = va, F = f, F_Y = f_y)
+
+    # dims = 1 leaves F_Y unchanged; invariant holds
+    agg1 = IO.aggregate(mrio, :Sector; dims = 1)
+    @test agg1.env.F_Y !== nothing
+    @test agg1.env.F_Y.data == f_y.data
+    @test size(agg1.env.F_Y.data, 2) == size(agg1.Y.data, 2)
+    @test agg1.env.F_Y.col_indices == agg1.Y.col_indices
+    @test agg1.env.F_Y.row_indices == agg1.env.F.row_indices
+
+    # dims = 2 by :CountryCode (present in Y.col_indices) groups F_Y like Y; invariant holds
+    agg2_cc = IO.aggregate(mrio, :CountryCode; dims = 2)
+    @test agg2_cc.env.F_Y !== nothing
+    @test size(agg2_cc.env.F_Y.data) == (2, 2)
+    @test agg2_cc.env.F_Y.data ≈ [2.0 5.0; 30.0 70.0]
+    @test size(agg2_cc.env.F_Y.data, 2) == size(agg2_cc.Y.data, 2)
+    @test agg2_cc.env.F_Y.col_indices == agg2_cc.Y.col_indices
+    @test agg2_cc.env.F_Y.row_indices == agg2_cc.env.F.row_indices
+
+    # dims = 2 by :Sector (absent from Y.col_indices) leaves F_Y unchanged; invariant holds
+    agg2_sec = IO.aggregate(mrio, :Sector; dims = 2)
+    @test agg2_sec.env.F_Y !== nothing
+    @test agg2_sec.env.F_Y.data == f_y.data
+    @test size(agg2_sec.env.F_Y.data, 2) == size(agg2_sec.Y.data, 2)
+    @test agg2_sec.env.F_Y.col_indices == agg2_sec.Y.col_indices
+    @test agg2_sec.env.F_Y.row_indices == agg2_sec.env.F.row_indices
+
+    # When F_Y is nothing, aggregation keeps it nothing
+    mrio_no_fy = assemble_mrio(; Z = z, Y = y, VA = va, F = f)
+    @test IO.aggregate(mrio_no_fy, :Sector; dims = 1).env.F_Y === nothing
+    @test IO.aggregate(mrio_no_fy, :CountryCode; dims = 2).env.F_Y === nothing
+    @test IO.aggregate(mrio_no_fy, :Sector; dims = 2).env.F_Y === nothing
+end

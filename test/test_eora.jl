@@ -442,7 +442,7 @@ end
 end
 
 @testset "Eora File Loading Layout" begin
-    function write_eora_fixture(dir; va_cols = 2, q_cols = 2)
+    function write_eora_fixture(dir; va_cols = 2, q_cols = 2, qy_cols = 2, qy_rows = 1, write_qy = true)
         mkpath(dir)
         open(joinpath(dir, "T.txt"), "w") do io
             write(io, "1.0,2.0\n3.0,4.0\n")
@@ -465,6 +465,13 @@ end
         open(joinpath(dir, "Q.txt"), "w") do io
             write(io, join(fill("0.5", q_cols), ",") * "\n")
         end
+        if write_qy
+            open(joinpath(dir, "QY.txt"), "w") do io
+                for _ in 1:qy_rows
+                    write(io, join(fill("0.25", qy_cols), ",") * "\n")
+                end
+            end
+        end
         open(joinpath(dir, "labels_Q.txt"), "w") do io
             write(io, "CO2\tFossil\n")
         end
@@ -480,6 +487,11 @@ end
         @test size(e1.VA.data) == (1, 2)
         @test size(e1.FD.data) == (2, 2)
         @test size(e1.env.F.data) == (1, 2)
+        @test e1.env.F_Y isa IO.MatrixEntry
+        @test size(e1.env.F_Y.data) == (1, 2)
+        @test e1.env.F_Y.data == [0.25 0.25]
+        @test e1.env.F_Y.col_indices == e1.FD.col_indices
+        @test e1.env.F_Y.row_indices == e1.env.F.row_indices
         @test e2.T.data == e1.T.data
         # Label columns parsed via CSV.File match expected names and values
         @test names(e1.T.row_indices) == ["CountryCode", "Industry", "Sector"]
@@ -522,6 +534,9 @@ end
         open(joinpath(dir, "Q.txt"), "w") do io
             write(io, "4.0,7.0,99.0\n")
         end
+        open(joinpath(dir, "QY.txt"), "w") do io
+            write(io, "1.25,2.75,99.0\n")
+        end
         open(joinpath(dir, "labels_Q.txt"), "w") do io
             write(io, "CO2\tFossil\n")
         end
@@ -533,6 +548,11 @@ end
         @test e.A.data[:, 2] == [0.0, 0.0]
         @test e.env.A.data[:, 1] ≈ [4.0 / 22.0]
         @test e.env.A.data[:, 2] == [0.0]
+        @test e.env.F_Y isa IO.MatrixEntry
+        @test size(e.env.F_Y.data) == (1, 2)
+        @test e.env.F_Y.data == [1.25 2.75]
+        @test e.env.F_Y.col_indices == e.FD.col_indices
+        @test e.env.F_Y.row_indices == e.env.F.row_indices
         @test e.L.factorization_cache[] === nothing
     end
 
@@ -543,6 +563,24 @@ end
 
     mktempdir() do dir
         write_eora_fixture(dir; q_cols = 3)
+        @test_throws DimensionMismatch Eora(dir)
+    end
+
+    # Missing QY.txt throws ArgumentError
+    mktempdir() do dir
+        write_eora_fixture(dir; write_qy = false)
+        @test_throws ArgumentError Eora(dir)
+    end
+
+    # QY.txt column mismatch throws DimensionMismatch
+    mktempdir() do dir
+        write_eora_fixture(dir; qy_cols = 3)
+        @test_throws DimensionMismatch Eora(dir)
+    end
+
+    # QY.txt row mismatch throws DimensionMismatch
+    mktempdir() do dir
+        write_eora_fixture(dir; qy_rows = 2)
         @test_throws DimensionMismatch Eora(dir)
     end
 end

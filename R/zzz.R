@@ -397,11 +397,13 @@ print.SeriesEntry <- function(x, ...) {
 new_environmental_extension <- function(proxy) {
   f_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":F"))
   a_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":A"))
-  
+  f_y_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":F_Y"))
+
   structure(
     list(
       F = new_matrix_entry(f_proxy),
       A = new_matrix_entry(a_proxy),
+      F_Y = if (is.null(f_y_proxy)) NULL else new_matrix_entry(f_y_proxy),
       proxy = proxy
     ),
     class = "EnvironmentalExtension"
@@ -411,7 +413,11 @@ new_environmental_extension <- function(proxy) {
 #' @export
 print.EnvironmentalExtension <- function(x, ...) {
   cat("EnvironmentalExtension wrapper\n")
-  cat("Fields: F (direct impacts), A (intensities)\n")
+  if (is.null(x$F_Y)) {
+    cat("Fields: F (direct impacts), A (intensities)\n")
+  } else {
+    cat("Fields: F (direct impacts), A (intensities), F_Y (final-demand direct impacts)\n")
+  }
   invisible(x)
 }
 

@@ -122,21 +122,26 @@ export make_named_tuple, make_named_tuple_vector
         mkpath(sut_dir)
         mkpath(sat_dir)
 
-        t_mat = fill(1.0, 8, 8)
+        t_mat = zeros(8, 8)
         t_mat[1, 3] = 10.0
         t_mat[2, 4] = 10.0
         t_mat[5, 7] = 10.0
         t_mat[6, 8] = 10.0
+        for i in (3, 4, 7, 8), j in (1, 2, 5, 6)
+            t_mat[i, j] = 1.0
+        end
         t_csv = join([join(t_mat[i, :], ",") for i in 1:8], "\n") * "\n"
         y_csv = join([join(fill(0.5, 12), ",") for _ in 1:8], "\n") * "\n"
         va_row = "1.0,1.0,0.0,0.0,1.0,1.0,0.0,0.0"
         va_csv = va_row * "\n" * va_row * "\n"
         q_csv = "0.2,0.2,0.0,0.0,0.2,0.2,0.0,0.0\n"
+        yq_csv = join(fill(0.1, 12), ",") * "\n"
 
         write(joinpath(sut_dir, "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"), t_csv)
         write(joinpath(sut_dir, "20240417_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_Markup001(full).csv"), y_csv)
         write(joinpath(sut_dir, "20240417_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_Markup001(full).csv"), va_csv)
         write(joinpath(sat_dir, "20250101_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"), q_csv)
+        write(joinpath(sat_dir, "20250101_120secMother_AllCountries_002_YQ-Results_$(year)_0$(version)_Markup001(full).csv"), yq_csv)
 
         readme_file = joinpath(tmpdir, "GLORIA_ReadMe_0$(version).xlsx")
         Parser.XLSX.writetable(

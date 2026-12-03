@@ -421,7 +421,11 @@ end
     environmental_impact(env::EnvironmentalExtension, production)
     environmental_impact(mrio::MRIO, production)
 
-Calculate environmental impacts from a production vector or matrix.
+Calculate production-based environmental impacts (`env.A * production`) from a
+production vector or matrix.
+
+This computes industry impacts only and explicitly excludes the final-demand
+satellite (`env.F_Y`).
 
 For vector input, returns a `SeriesEntry` indexed by environmental stressors.
 For matrix input, columns are treated as production scenarios and a `MatrixEntry`

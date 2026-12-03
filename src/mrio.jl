@@ -56,12 +56,14 @@ Load and construct complete Eora MRIO database from file directory.
 - `labels_T.txt`: Sector labels for T matrix (Country, Industry, Sector)
 - `labels_VA.txt`: Value added category labels
 - `labels_FD.txt`: Final demand category labels
-- Environmental files (Q.txt, labels_Q.txt) for environmental extension
+- Environmental files (`Q.txt`, `QY.txt`, `labels_Q.txt`) for environmental extension
 
 # File Layout Requirement
 `VA.txt` columns and `Q.txt` columns must align one-to-one with the rows of
 `T.txt` (one column per `T` row, including the `ROW` aggregate region, which
-is filtered out during loading). A `DimensionMismatch` is thrown otherwise.
+is filtered out during loading). `QY.txt` columns must align one-to-one with
+the rows of `labels_FD.txt` (including `ROW`), and `QY.txt` rows must equal
+`Q.txt` rows. A `DimensionMismatch` is thrown otherwise.
 
 # Returns
 - `MRIO`: Complete MRIO database with all matrices and environmental data
@@ -97,7 +99,7 @@ end
 
 function Eora(path::String)
     isdir(path) || throw(ArgumentError("Eora database directory does not exist: $path"))
-    required_files = ["T.txt", "labels_T.txt", "VA.txt", "labels_VA.txt", "FD.txt", "labels_FD.txt", "Q.txt", "labels_Q.txt"]
+    required_files = ["T.txt", "labels_T.txt", "VA.txt", "labels_VA.txt", "FD.txt", "labels_FD.txt", "Q.txt", "QY.txt", "labels_Q.txt"]
     missing_files = filter(f -> !isfile(joinpath(path, f)), required_files)
     isempty(missing_files) || throw(ArgumentError("Eora database directory $path is missing required files: $(join(missing_files, ", "))"))
     # Parallel file reading using Threads.@spawn
@@ -117,6 +119,7 @@ function Eora(path::String)
     )
 
     q_task = Threads.@spawn CSV.read(joinpath(path, "Q.txt"), Tables.matrix, header = false)
+    qy_task = Threads.@spawn CSV.read(joinpath(path, "QY.txt"), Tables.matrix, header = false)
     q_indices_task = Threads.@spawn _read_eora_labels(
         joinpath(path, "labels_Q.txt"), [1, 2], [:Stressor, :Source]
     )
@@ -128,6 +131,7 @@ function Eora(path::String)
     v_matrix = fetch(v_task)
     v_colnames = fetch(v_colnames_task)
     q_matrix = fetch(q_task)
+    qy_matrix = fetch(qy_task)
     q_indices = fetch(q_indices_task)
 
     row_mask = t_indices.CountryCode .!= "ROW"
@@ -148,14 +152,28 @@ function Eora(path::String)
 
     t_indices_clean = t_indices[row_mask, :]
     y_mask = y_indices.CountryCode .!= "ROW"
+    size(qy_matrix, 2) == length(y_mask) || throw(
+        DimensionMismatch(
+            "QY.txt has $(size(qy_matrix, 2)) columns but labels_FD.txt has $(length(y_mask)) rows; " *
+                "QY.txt columns must align one-to-one with labels_FD.txt rows (one column per FD label row, " *
+                "including the ROW aggregate region, which is filtered out during loading)"
+        )
+    )
+    size(qy_matrix, 1) == size(q_matrix, 1) || throw(
+        DimensionMismatch(
+            "QY.txt has $(size(qy_matrix, 1)) rows but Q.txt has $(size(q_matrix, 1)) rows; " *
+                "QY.txt must have one row per stressor in Q.txt"
+        )
+    )
     y_indices_clean = y_indices[y_mask, :]
 
     z = MatrixEntry(t_matrix[row_mask, row_mask], t_indices_clean, t_indices_clean)
     y = MatrixEntry(y_matrix[row_mask, y_mask], y_indices_clean, t_indices_clean)
     va = MatrixEntry(v_matrix[:, row_mask], t_indices_clean, v_colnames)
     f = MatrixEntry(q_matrix[:, row_mask], t_indices_clean, q_indices)
+    f_y = MatrixEntry(qy_matrix[:, y_mask], y_indices_clean, q_indices)
 
-    return assemble_mrio!(; Z = z, Y = y, VA = va, F = f)
+    return assemble_mrio!(; Z = z, Y = y, VA = va, F = f, F_Y = f_y)
 end
 
 """

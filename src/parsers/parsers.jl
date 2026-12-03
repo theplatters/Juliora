@@ -51,7 +51,7 @@ const N_REGIONS = 164
 const N_SECTORS = 120
 
 const GLORIA_CACHE_SCHEMA = "Juliora.GLORIA.MRIO"
-const GLORIA_CACHE_VERSION = 2 # Bump when the serialized layout or required fields change.
+const GLORIA_CACHE_VERSION = 3 # Bump when the serialized layout or required fields change.
 const _GLORIA_CACHE_FIELDS = ("A", "T", "VA", "FD", "X", "env")
 
 is_gloria_cache_path(path::String) = endswith(lowercase(path), ".jld2") || endswith(lowercase(path), ".jdl2")
@@ -105,11 +105,11 @@ save_gloria_cache(mrio::MRIO, path::String) = save_gloria_cache(path, mrio)
 """
     load_gloria_cache(path::String)::MRIO
 
-Load and validate an MRIO from a versioned `.jld2` cache (schema version 2).
+Load and validate an MRIO from a versioned `.jld2` cache (schema version 3).
 The `.jdl2` spelling is also accepted. The Leontief factorization `L` is
 reconstructed lazily for square systems and factored on first use. Missing,
-malformed, stale/version-1, incompatible, and invalid files produce descriptive
-errors.
+malformed, stale (version 1 or 2), incompatible, and invalid files produce
+descriptive errors.
 """
 function load_gloria_cache(path::String)::MRIO
     _check_cache_path(path)
@@ -169,6 +169,7 @@ struct TFile <: AbstractGloriaElement end
 struct YFile <: AbstractGloriaElement end
 struct VAFile <: AbstractGloriaElement end
 struct QFile <: AbstractGloriaElement end
+struct YQFile <: AbstractGloriaElement end
 
 const _ROW_SCAN_MIN_CHUNK = 1 << 20 # 1 MiB minimum chunk for threaded newline search
 
@@ -480,6 +481,19 @@ end
 """Build the [`TableLayout`](@ref) for a GLORIA Q (satellite) table."""
 function q_layout(nrows::Integer, n_regions::Integer, n_sectors::Integer)::TableLayout{1}
     return va_layout(nrows, n_regions, n_sectors)
+end
+
+"""Build the [`TableLayout`](@ref) for a GLORIA YQ (final-demand satellite) table."""
+function yq_layout(nrows::Integer, n_regions::Integer, n_fd::Integer)::TableLayout{1}
+    m = Int(nrows)
+    nr = Int(n_regions)
+    nf = Int(n_fd)
+    (m < 0 || nr < 0 || nf < 0) && throw(ArgumentError("nrows, n_regions, and n_fd must be non-negative"))
+    ncols = nr * nf
+    row_dest = fill(Int32(1), m)
+    row_local = collect(Int32, 1:m)
+    col_local = (collect(Int32, 1:ncols),)
+    return TableLayout{1}(m, ncols, row_dest, row_local, col_local, nothing, nothing, 0)
 end
 
 function _format_sut_label(labels::Union{Nothing, Vector{String}}, local_idx::Int, n_sectors::Int, kind::String)::String
@@ -837,6 +851,30 @@ function parse(
     return scan_table!(Q, raw_data, layout; delim = delim, fname = fname, row_starts = rs)
 end
 
+function parse(
+        ::YQFile,
+        raw_data::Vector{UInt8};
+        delim::Char = ',',
+        n_regions::Integer = N_REGIONS,
+        n_fd::Integer = 6,
+        fname::String = "YQ",
+        row_starts::Union{Nothing, Vector{Int}} = nothing,
+    )::Matrix{Float64}
+    (n_regions < 0 || n_fd < 0) && throw(ArgumentError("n_regions and n_fd must be non-negative"))
+    isempty(raw_data) && return zeros(0, 0)
+
+    delim_byte = UInt8(delim)
+    ncols_expected = Int(n_regions) * Int(n_fd)
+    ncols = count_first_row_columns(raw_data, delim_byte)
+    ncols == ncols_expected ||
+        throw(ParserError("$fname: expected $ncols_expected columns ($n_regions regions x $n_fd final-demand categories), found $ncols"))
+
+    rs = row_starts === nothing ? find_row_starts(raw_data, cld(length(raw_data), 2 * ncols + 2)) : row_starts
+    layout = yq_layout(length(rs), n_regions, n_fd)
+    YQ = zeros(Float64, layout.nrows, ncols_expected)
+    return scan_table!(YQ, raw_data, layout; delim = delim, fname = fname, row_starts = rs)
+end
+
 function detect_gloria_dims(y_bytes::Vector{UInt8}, delim::Char = ','; y_row_starts::Union{Nothing, Vector{Int}} = nothing)
     delim_byte = UInt8(delim)
     len = length(y_bytes)
@@ -1084,18 +1122,19 @@ function _build_category_indices(regions_clean, categories::Vector)::DataFrame
 end
 
 """
-    sut_to_iot!(g, Z, Y, VA, Q, regions, sectors, va_cats, fd_cats, sat_df)
+    sut_to_iot!(g, Z, Y, VA, Q, YQ, regions, sectors, va_cats, fd_cats, sat_df)
 
 Convert GLORIA Supply-Use tables with strictly diagonal supply (`g = diag(S)`)
 and use matrix already stored in the `Z` buffer into labelled input-output
-tables `(Z, Y, VA, F)` ready for [`assemble_mrio!`](@ref).
+tables `(Z, Y, VA, F, F_Y)` ready for [`assemble_mrio!`](@ref).
 
 1. Validates `g` (length matches `length(regions) * length(sectors)` and all
-   entries are non-negative) and the dimensions of `Z`, `Y`, `VA`, and `Q`.
+   entries are non-negative) and the dimensions of `Z`, `Y`, `VA`, `Q`, and `YQ`.
 2. Drops empty countries: a region is empty when `g == 0` for all its
    industries and all its rows and columns in `Z` (`U`) are zero.
 3. Zeroes the `Z`, `VA`, and `Q` columns of zero-supply industries in non-empty
    regions (`g_k == 0`) in place, emitting a single `@warn` with the count.
+   Does not zero `YQ` columns.
 """
 function sut_to_iot!(
         g::AbstractVector{<:Real},
@@ -1103,6 +1142,7 @@ function sut_to_iot!(
         Y::Matrix{Float64},
         VA::Matrix{Float64},
         Q::Matrix{Float64},
+        YQ::Matrix{Float64},
         regions::Vector,
         sectors::Vector,
         va_cats::Vector,
@@ -1132,6 +1172,9 @@ function sut_to_iot!(
     size(Q) == (nrow(sat_df), n_ind) || throw(
         DimensionMismatch("Q has size $(size(Q)), expected ($(nrow(sat_df)), $n_ind)")
     )
+    size(YQ) == (nrow(sat_df), n_regions * n_fd) || throw(
+        DimensionMismatch("YQ has size $(size(YQ)), expected ($(nrow(sat_df)), $(n_regions * n_fd))")
+    )
 
     n_negative = count(<(0), g)
     n_negative == 0 || throw(
@@ -1146,6 +1189,7 @@ function sut_to_iot!(
         Y_clean = Y
         VA_clean = VA
         Q_clean = Q
+        YQ_clean = YQ
         g_clean = g
         regions_clean = regions
     else
@@ -1159,6 +1203,7 @@ function sut_to_iot!(
         Y_clean = Y[keep_ind, keep_fd]
         VA_clean = VA[keep_va, keep_ind]
         Q_clean = Q[:, keep_ind]
+        YQ_clean = YQ[:, keep_fd]
         g_clean = g[keep_ind]
         regions_clean = regions[keep_country]
     end
@@ -1191,8 +1236,9 @@ function sut_to_iot!(
     Y_entry = MatrixEntry(Y_clean, fd_col_indices, t_row_indices)
     VA_entry = MatrixEntry(VA_clean, t_row_indices, va_row_indices)
     F_entry = MatrixEntry(Q_clean, t_row_indices, sat_df)
+    F_Y_entry = MatrixEntry(YQ_clean, fd_col_indices, sat_df)
 
-    return (Z = Z_entry, Y = Y_entry, VA = VA_entry, F = F_entry)
+    return (Z = Z_entry, Y = Y_entry, VA = VA_entry, F = F_entry, F_Y = F_Y_entry)
 end
 
 function sut_to_iot!(
@@ -1201,13 +1247,14 @@ function sut_to_iot!(
         Y::Matrix{Float64},
         VA::Matrix{Float64},
         Q::Matrix{Float64},
+        YQ::Matrix{Float64},
         regions::Vector,
         sectors::Vector,
         va_cats::Vector,
         fd_cats::Vector,
         sat_df::DataFrame,
     )
-    return sut_to_iot!(S.diag, Z, Y, VA, Q, regions, sectors, va_cats, fd_cats, sat_df)
+    return sut_to_iot!(S.diag, Z, Y, VA, Q, YQ, regions, sectors, va_cats, fd_cats, sat_df)
 end
 
 
@@ -1280,18 +1327,26 @@ function parse_gloria(
     size(Q_SUT, 1) == nrow(sat_df) ||
         throw(ParserError("Satellites sheet lists $(nrow(sat_df)) indicators but the satellite table has $(size(Q_SUT, 1)) rows"))
 
+    yq_bytes = entry_bytes(src, :YQ)
+    yq_name = _entry_suffix(:YQ, src.year, src.version)
+    YQ_SUT = parse(YQFile(), yq_bytes; n_regions = n_regions, n_fd = length(fd_cats), fname = yq_name)
+    yq_bytes = nothing
+    size(YQ_SUT, 1) == nrow(sat_df) ||
+        throw(ParserError("Satellites sheet lists $(nrow(sat_df)) indicators but the final-demand satellite table ($yq_name) has $(size(YQ_SUT, 1)) rows"))
+
     @info "Constructing MRIO"
     g = S.diag
     S = nothing
     large = size(U, 1) > 1000
-    iot = sut_to_iot!(g, U, Y, VA, Q_SUT, regions, sectors, va_cats, fd_cats, sat_df)
+    iot = sut_to_iot!(g, U, Y, VA, Q_SUT, YQ_SUT, regions, sectors, va_cats, fd_cats, sat_df)
     g = nothing
     U = nothing
     Y = nothing
     VA = nothing
     Q_SUT = nothing
+    YQ_SUT = nothing
     large && GC.gc()
-    return assemble_mrio!(; Z = iot.Z, Y = iot.Y, VA = iot.VA, F = iot.F)
+    return assemble_mrio!(; Z = iot.Z, Y = iot.Y, VA = iot.VA, F = iot.F, F_Y = iot.F_Y)
 end
 
 end # Module End

@@ -21,6 +21,23 @@
     @test env_ext isa EnvironmentalExtension
     @test env_ext.A isa IO.MatrixEntry
     @test env_ext.F isa IO.MatrixEntry
+    @test env_ext.F_Y === nothing
+
+    # Three-argument constructor with final-demand satellite F_Y
+    fd_indices = DataFrame(
+        CountryCode = ["USA", "CHN"],
+        Category = ["Households", "Households"]
+    )
+    f_y_data = [0.5 1.5; 2.5 3.5; 4.5 5.5]
+    f_y_matrix = IO.MatrixEntry(f_y_data, fd_indices, stressor_indices)
+    env_ext_with_fy = EnvironmentalExtension(f_matrix, a_matrix, f_y_matrix)
+    @test env_ext_with_fy isa EnvironmentalExtension
+    @test env_ext_with_fy.F === f_matrix
+    @test env_ext_with_fy.A === a_matrix
+    @test env_ext_with_fy.F_Y === f_y_matrix
+    @test size(env_ext_with_fy.F_Y.data) == (3, 2)
+    @test env_ext_with_fy.F_Y.data == f_y_data
+    @test EnvironmentalExtension(f_matrix, a_matrix, nothing).F_Y === nothing
     
     # Test that dimensions are correct
     @test size(env_ext.F.data) == (3, 3)
