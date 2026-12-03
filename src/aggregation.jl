@@ -59,7 +59,7 @@ function aggregate(mrio::MRIO, cols; dims::Int = 1, agg_func = sum)
 
     # Calculate new Leontief factorization L_agg (nothing for non-square systems)
     if size(A_agg.data, 1) == size(A_agg.data, 2)
-        L_agg = calculate_leontief_factorization(A_agg)
+        L_agg = LeontiefFactorization(A_agg)
     else
         L_agg = nothing
     end

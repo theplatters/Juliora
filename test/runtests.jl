@@ -17,6 +17,7 @@ const TEST_GROUPS = [
     "matrixentry" => ("MatrixEntry Tests", "test_matrixentry.jl"),
     "seriesentry" => ("SeriesEntry Tests", "test_seriesentry.jl"),
     "leontief" => ("Leontief Factorization Tests", "test_leontief_factorization.jl"),
+    "assembly" => ("MRIO Assembly Tests", "test_assembly.jl"),
     "boolean_indexing" => ("Boolean Indexing Tests", "test_boolean_indexing.jl"),
     "filtering" => ("Filtering Tests", "test_filtering.jl"),
     "environmental" => ("Environmental Extension Tests", "test_environmental_extension.jl"),

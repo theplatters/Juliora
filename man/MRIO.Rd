@@ -4,7 +4,7 @@
 \alias{MRIO}
 \title{Construct MRIO object}
 \usage{
-MRIO(Z, Y, VA)
+MRIO(Z, Y, VA, X = NULL)
 }
 \arguments{
 \item{Z}{A MatrixEntry representing intermediate transactions.}
@@ -12,6 +12,8 @@ MRIO(Z, Y, VA)
 \item{Y}{A MatrixEntry representing final demand.}
 
 \item{VA}{A MatrixEntry representing value added.}
+
+\item{X}{Optional SeriesEntry or numeric vector of total output per column of Z (required when Z is non-square).}
 }
 \value{
 An MRIO object wrapping the Julia MRIO database.
