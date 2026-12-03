@@ -8,9 +8,9 @@ Complete global multi-region input-output (MRIO) database structure.
 - `T::MatrixEntry`: Intermediate transaction matrix (monetary flows between sectors)
 - `VA::MatrixEntry`: Value added matrix (primary inputs by sector)
 - `FD::MatrixEntry`: Final demand matrix (consumption, investment, government, exports)
-- `L::Union{LeontiefFactorization,Nothing}`: Leontief factorization (lu of I-A), nothing for non-square systems
-- `X::SeriesEntry`: Total output vector by sector (a zero vector for non-square systems built via the keyword constructor)
-- `env::Union{EnvironmentalExtension,Nothing}`: Environmental impact data, nothing when constructed without environmental data
+- `L::Union{LeontiefFactorization,Nothing}`: Lazy Leontief factorization (`lu!(I - A)` computed on first use), `nothing` for non-square systems
+- `X::SeriesEntry`: Total output vector by sector
+- `env::Union{EnvironmentalExtension,Nothing}`: Environmental impact data, `nothing` when constructed without environmental data
 
 
 # Matrix Dimensions
@@ -19,15 +19,17 @@ All matrices share consistent country-sector dimensions, typically:
 - Environmental: Stressors × (Countries × Sectors)
 
 # Keyword Constructor
-`MRIO(; Z, Y, VA)` builds a database from transaction (`Z`), final demand
-(`Y`), and value added (`VA`) matrices. It validates that
-`size(Y.data, 1) == size(Z.data, 1)` and `size(VA.data, 2) == size(Z.data, 2)`
-and throws a `DimensionMismatch` otherwise. Square systems get real `A`/`L`/`X`
-values; non-square systems get `L = nothing` and a zero `X` vector (so `A`
-equals the raw monetary flows, see `calculate_technical_coefficients`). The
-keyword constructor never fabricates environmental data: `env` is always
-`nothing`, and `environmental_impact`/`induced_production` throw a clear
-`ArgumentError` when the data they need is absent.
+`MRIO(; Z, Y, VA, X = nothing)` builds a database from transaction (`Z`), final
+demand (`Y`), value added (`VA`), and optional total output (`X`) via
+[`assemble_mrio`](@ref). It validates that `size(Y.data, 1) == size(Z.data, 1)`
+and `size(VA.data, 2) == size(Z.data, 2)` (throwing `DimensionMismatch`
+otherwise). Square systems derive `x = rowsum(Z) + rowsum(Y)` when `X` is
+omitted and attach a lazy `LeontiefFactorization`; non-square systems require
+an explicit column total output `X` (throwing `ArgumentError` otherwise) and
+set `L = nothing`. Sectors with zero total output get coefficient `0.0` in `A`
+with a single `@warn`. The keyword constructor never fabricates environmental
+data: `env` is always `nothing`, and `environmental_impact`/`induced_production`
+throw a clear `ArgumentError` when the data they need is absent.
 """
 struct MRIO
     A::MatrixEntry
@@ -107,42 +109,46 @@ function Eora(path::String)
         @select(CountryCode = Column2, Industry = Column3, Category = Column4)
     end
 
+    q_task = Threads.@spawn CSV.read(joinpath(path, "Q.txt"), Tables.matrix, header = false)
+    q_indices_task = Threads.@spawn @chain read_csv(joinpath(path, "labels_Q.txt"), delim = "\t", col_names = false) begin
+        @select(Stressor = Column1, Source = Column2)
+    end
 
     t_indices = fetch(t_indices_task)
     t_matrix = fetch(t_task)
+    y_indices = fetch(y_indices_task)
+    y_matrix = fetch(y_task)
+    v_matrix = fetch(v_task)
+    v_colnames = fetch(v_colnames_task)
+    q_matrix = fetch(q_task)
+    q_indices = fetch(q_indices_task)
 
     row_mask = t_indices.CountryCode .!= "ROW"
-    t_indices_clean = t_indices[row_mask, :]
-    t = MatrixEntry(t_matrix[row_mask, row_mask], t_indices_clean, t_indices_clean)
-
-
-    y_indices = fetch(y_indices_task)
-
-    y_mask = y_indices.CountryCode .!= "ROW"
-    y_indices_clean = y_indices[y_mask, :]
-    y = MatrixEntry(fetch(y_task)[row_mask, y_mask], y_indices_clean, t_indices_clean)
-    x = calculate_total_output(t.data, y.data)
-    a = calculate_technical_coefficients(t, x)
-    l = calculate_leontief_factorization(a)
-    v = fetch(v_task)
-    v_colnames = fetch(v_colnames_task)
-    size(v, 2) == size(t_matrix, 1) || throw(
+    size(v_matrix, 2) == size(t_matrix, 1) || throw(
         DimensionMismatch(
-            "VA.txt has $(size(v, 2)) columns but T has $(size(t_matrix, 1)) rows; " *
+            "VA.txt has $(size(v_matrix, 2)) columns but T has $(size(t_matrix, 1)) rows; " *
                 "VA.txt columns must align one-to-one with T rows (one column per T row, " *
                 "including the ROW aggregate region, which is filtered out during loading)"
         )
     )
-
-    return MRIO(
-        a,
-        t,
-        MatrixEntry(v[:, row_mask], t_indices_clean, v_colnames),
-        y,
-        l,
-        SeriesEntry(x, t_indices_clean),
-        EnvironmentalExtension(path, x, t_indices_clean, row_mask),
+    size(q_matrix, 2) == length(row_mask) || throw(
+        DimensionMismatch(
+            "Q.txt has $(size(q_matrix, 2)) columns but T has $(length(row_mask)) rows; " *
+                "Q.txt columns must align one-to-one with T rows (one column per T row, " *
+                "including the ROW aggregate region, which is filtered out during loading)"
+        )
     )
+
+    t_indices_clean = t_indices[row_mask, :]
+    y_mask = y_indices.CountryCode .!= "ROW"
+    y_indices_clean = y_indices[y_mask, :]
+
+    z = MatrixEntry(t_matrix[row_mask, row_mask], t_indices_clean, t_indices_clean)
+    y = MatrixEntry(y_matrix[row_mask, y_mask], y_indices_clean, t_indices_clean)
+    va = MatrixEntry(v_matrix[:, row_mask], t_indices_clean, v_colnames)
+    f = MatrixEntry(q_matrix[:, row_mask], t_indices_clean, q_indices)
+
+    return assemble_mrio!(; Z = z, Y = y, VA = va, F = f)
 end
 
 """
@@ -180,83 +186,28 @@ end
 
 
 """
-    calculate_technical_coefficients(T::MatrixEntry, x; warn_zero_output::Bool = true)
+    MRIO(; Z::MatrixEntry, Y::MatrixEntry, VA::MatrixEntry, X = nothing)
 
-Compute technical coefficients `A = T ./ x'` (column-wise division by total
-output). Zero-output sectors are guarded against `NaN`/`Inf` by dividing by
-`1.0` instead of `0.0`, so their coefficients equal the raw monetary flows; a
-single `@warn` per call reports how many such sectors exist (disable with
-`warn_zero_output = false`, e.g. for deliberate placeholder outputs). The
-numeric behavior is unchanged by the warning.
-"""
-function calculate_technical_coefficients(T::MatrixEntry, x; warn_zero_output::Bool = true)
-    n_zero = count(v -> v == 0, x)
-    if n_zero > 0 && warn_zero_output
-        @warn "calculate_technical_coefficients: $n_zero of $(length(x)) sectors have zero total output; their coefficients equal raw monetary flows (division by zero guarded)"
-    end
-    return MatrixEntry(T.data ./ replace(x, 0.0 => 1.0)', T.col_indices, T.row_indices)
-end
-function calculate_total_output(t_data, y_data)
-    x = Vector{Float64}(undef, size(t_data, 1))
-    @inbounds for i in 1:size(t_data, 1)
-        x[i] = sum(view(t_data, i, :)) + sum(view(y_data, i, :))
-    end
-    return x
-end
+Build an `MRIO` from transaction (`Z`), final demand (`Y`), value added (`VA`),
+and optional total output (`X`) via [`assemble_mrio`](@ref).
 
+Requires `size(Y.data, 1) == size(Z.data, 1)` and
+`size(VA.data, 2) == size(Z.data, 2)` (`DimensionMismatch` otherwise). Square
+systems derive `x = rowsum(Z) + rowsum(Y)` when `X === nothing` and attach a
+lazy `LeontiefFactorization`. Non-square systems require an explicit column
+total output `X` (`ArgumentError` otherwise) and set `L = nothing`. Sectors
+with zero total output receive coefficient `0.0` in `A` with a single `@warn`.
+The environmental extension is always `nothing`; use [`assemble_mrio`](@ref)
+with `F`, `environmental_impact` with an explicit `EnvironmentalExtension`, or
+build via `Eora`/`Gloria`/`parse_gloria` for environmental analysis.
 """
-    MRIO(; Z::MatrixEntry, Y::MatrixEntry, VA::MatrixEntry)
-
-Build an `MRIO` from transaction (`Z`), final demand (`Y`), and value added
-(`VA`) matrices. Requires `size(Y.data, 1) == size(Z.data, 1)` (one final
-demand row per transaction row) and `size(VA.data, 2) == size(Z.data, 2)` (one
-value added column per transaction column); throws a `DimensionMismatch`
-otherwise. Square systems get real technical coefficients, a real Leontief
-factorization, and a real total output vector. Non-square systems get
-`L = nothing` and a zero total output vector (so `A` equals the raw monetary
-flows). The environmental extension is always `nothing`; use
-`environmental_impact` with an explicit `EnvironmentalExtension`, or build via
-`Eora`/`Gloria`/`parse_gloria`, for environmental analysis.
-"""
-function MRIO(; Z::MatrixEntry, Y::MatrixEntry, VA::MatrixEntry)
-    size(Y.data, 1) == size(Z.data, 1) || throw(
-        DimensionMismatch(
-            "Y has $(size(Y.data, 1)) rows but Z has $(size(Z.data, 1)) rows; " *
-                "Y must have one row per Z row"
-        )
+function MRIO(;
+        Z::MatrixEntry,
+        Y::MatrixEntry,
+        VA::MatrixEntry,
+        X::Union{SeriesEntry, AbstractVector{<:Real}, Nothing} = nothing,
     )
-    size(VA.data, 2) == size(Z.data, 2) || throw(
-        DimensionMismatch(
-            "VA has $(size(VA.data, 2)) columns but Z has $(size(Z.data, 2)) columns; " *
-                "VA must have one column per Z column"
-        )
-    )
-    if size(Z.data, 1) == size(Z.data, 2)
-        x = calculate_total_output(Z.data, Y.data)
-        a = calculate_technical_coefficients(Z, x)
-        l = calculate_leontief_factorization(a)
-        return MRIO(
-            a,
-            Z,
-            VA,
-            Y,
-            l,
-            SeriesEntry(x, Z.row_indices),
-            nothing
-        )
-    else
-        x = zeros(size(Z.data, 2))
-        a = calculate_technical_coefficients(Z, x; warn_zero_output = false)
-        return MRIO(
-            a,
-            Z,
-            VA,
-            Y,
-            nothing,
-            SeriesEntry(x, Z.col_indices),
-            nothing
-        )
-    end
+    return assemble_mrio(; Z = Z, Y = Y, VA = VA, X = X)
 end
 
 function Base.getproperty(eora::MRIO, sym::Symbol)

@@ -18,6 +18,10 @@ using Tidier
         include("test_leontief_factorization.jl")
     end
 
+    @testset "MRIO Assembly Tests" begin
+        include("test_assembly.jl")
+    end
+
     @testset "Boolean Indexing Tests" begin
         include("test_boolean_indexing.jl")
     end

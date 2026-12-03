@@ -29,7 +29,7 @@ using LinearAlgebra
     # but mathematically any invertible (I-A) works.
     a_data = [0.1 0.2 0.0; 0.3 0.1 0.2; 0.0 0.1 0.1]
     a_me = MatrixEntry(a_data, col_df, row_df)
-    lf = Juliora.calculate_leontief_factorization(a_me)
+    lf = Juliora.LeontiefFactorization(a_me)
 
     @testset "Helper Functions (update_row_indices & update_col_indices)" begin
         new_row_df = copy(row_df)
@@ -52,6 +52,8 @@ using LinearAlgebra
 
         lf2 = update_row_indices(lf, new_row_df)
         @test "NewCol" in names(lf2.row_indices)
+        @test lf.factorization_cache[] === nothing
+        @test lf2.factorization_cache[] === nothing
         @test lf2.factorization === lf.factorization
 
         lf3 = update_col_indices(lf, new_col_df)

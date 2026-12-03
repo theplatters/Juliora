@@ -293,7 +293,7 @@ test_that("mrio field access validates names and reads fields", {
   expect_true(is.null(env) || inherits(env, "EnvironmentalExtension"))
 })
 
-test_that("filter on MRIO with an empty selection errors clearly", {
+test_that("filter on MRIO passes sliced X for non-square results and errors on empty selection", {
   skip_if_not(is_julia_available(), "Julia environment not available for testing")
   mrio <- make_core_mrio()
 
@@ -305,4 +305,45 @@ test_that("filter on MRIO with an empty selection errors clearly", {
     suppressWarnings(dplyr::filter(mrio, CountryCode == "ZZZ", .dims = 2)),
     "empty selection"
   )
+
+  # Row filter (.dims = 1): keeps all columns so parent's X is passed intact
+  row_filtered <- suppressWarnings(dplyr::filter(mrio, CountryCode == "USA", .dims = 1))
+  expect_s3_class(row_filtered, "MRIO")
+  expect_equal(dim(row_filtered$Z), c(1, 2))
+  expect_null(row_filtered$L)
+  expect_equal(as.vector(row_filtered$X$data), as.vector(mrio$X$data))
+  expect_equal(as.vector(row_filtered$A$data), as.vector(mrio$A$data[1, ]))
+
+  # Column filter (.dims = 2): slices parent's X to the kept columns
+  col_filtered <- suppressWarnings(dplyr::filter(mrio, CountryCode == "USA", .dims = 2))
+  expect_s3_class(col_filtered, "MRIO")
+  expect_equal(dim(col_filtered$Z), c(2, 1))
+  expect_null(col_filtered$L)
+  expect_equal(as.vector(col_filtered$X$data), as.vector(mrio$X$data)[1])
+  expect_equal(as.vector(col_filtered$A$data), as.vector(mrio$A$data[, 1]))
+})
+
+test_that("MRIO validates X and requires X for non-square Z", {
+  skip_if_not(is_julia_available(), "Julia environment not available for testing")
+  row_idx <- data.frame(CountryCode = c("USA", "CHN"), Sector = c("Agr", "Man"), stringsAsFactors = FALSE)
+  col_idx <- data.frame(CountryCode = c("USA", "CHN", "DEU"), Sector = c("Agr", "Man", "Ser"), stringsAsFactors = FALSE)
+  fd_idx <- data.frame(Category = "Households", stringsAsFactors = FALSE)
+  va_idx <- data.frame(Category = "Value added", stringsAsFactors = FALSE)
+  z_ns <- MatrixEntry(matrix(c(10, 2, 3, 4, 5, 6), nrow = 2, byrow = TRUE), col_idx, row_idx)
+  y_ns <- MatrixEntry(matrix(c(5, 6), nrow = 2), fd_idx, row_idx)
+  va_ns <- MatrixEntry(matrix(c(2, 3, 1), nrow = 1), col_idx, va_idx)
+
+  expect_error(MRIO(z_ns, y_ns, va_ns, X = "bad"), "NULL, a SeriesEntry, or a numeric vector")
+  expect_error(MRIO(z_ns, y_ns, va_ns), "explicit total output")
+
+  m_vec <- MRIO(z_ns, y_ns, va_ns, X = c(20, 10, 30))
+  expect_s3_class(m_vec, "MRIO")
+  expect_null(m_vec$L)
+  expect_equal(as.vector(m_vec$X$data), c(20, 10, 30))
+
+  x_ser <- SeriesEntry(c(20, 10, 30), col_idx)
+  m_ser <- MRIO(z_ns, y_ns, va_ns, X = x_ser)
+  expect_s3_class(m_ser, "MRIO")
+  expect_null(m_ser$L)
+  expect_equal(as.vector(m_ser$X$data), c(20, 10, 30))
 })

@@ -91,7 +91,7 @@ end
         z_matrix, # T
         va_matrix, # VA
         y_matrix, # FD
-        IO.calculate_leontief_factorization(z_matrix), # L
+        IO.LeontiefFactorization(z_matrix), # L
         SeriesEntry([10.0, 20.0, 30.0, 40.0], sector_indices), # X
         env # env
     )
@@ -146,7 +146,7 @@ end
         z_matrix,
         va_matrix,
         y_matrix,
-        IO.calculate_leontief_factorization(z_matrix),
+        IO.LeontiefFactorization(z_matrix),
         SeriesEntry([10.0, 20.0, 30.0, 40.0], sector_indices),
         env
     )

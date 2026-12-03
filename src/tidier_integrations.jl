@@ -18,11 +18,11 @@ function update_col_indices(se::SeriesEntry, new_col_indices)
 end
 
 function update_row_indices(m::LeontiefFactorization, new_row_indices)
-    return LeontiefFactorization(m.factorization, m.col_indices, safe_dataframe(new_row_indices))
+    return _relabel_leontief(m, m.col_indices, safe_dataframe(new_row_indices))
 end
 
 function update_col_indices(m::LeontiefFactorization, new_col_indices)
-    return LeontiefFactorization(m.factorization, safe_dataframe(new_col_indices), m.row_indices)
+    return _relabel_leontief(m, safe_dataframe(new_col_indices), m.row_indices)
 end
 
 """

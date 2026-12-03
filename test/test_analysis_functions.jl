@@ -451,7 +451,8 @@ end
     m_ns = MRIO(
         Z = z_ns,
         Y = IO.MatrixEntry(reshape([5.0, 6.0], 2, 1), DataFrame(Category = ["HH"]), z_ns.row_indices),
-        VA = IO.MatrixEntry([2.0 3.0 1.0], z_ns.col_indices, DataFrame(Category = ["C"]))
+        VA = IO.MatrixEntry([2.0 3.0 1.0], z_ns.col_indices, DataFrame(Category = ["C"])),
+        X = [20.0, 30.0, 40.0]
     )
     @test_throws ArgumentError induced_production(m_ns)
 

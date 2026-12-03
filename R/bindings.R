@@ -92,6 +92,7 @@ Gloria <- function(path, version, year) {
 #' @param Z A MatrixEntry representing intermediate transactions.
 #' @param Y A MatrixEntry representing final demand.
 #' @param VA A MatrixEntry representing value added.
+#' @param X Optional SeriesEntry or numeric vector of total output per column of Z (required when Z is non-square).
 #'
 #' @return An MRIO object wrapping the Julia MRIO database.
 #' @export
@@ -100,7 +101,7 @@ Gloria <- function(path, version, year) {
 #' \dontrun{
 #' mrio_db <- MRIO(Z_matrix, Y_matrix, VA_matrix)
 #' }
-MRIO <- function(Z, Y, VA) {
+MRIO <- function(Z, Y, VA, X = NULL) {
   if (!inherits(Z, "MatrixEntry")) {
     stop("Argument 'Z' must be a MatrixEntry object.", call. = FALSE)
   }
@@ -110,15 +111,34 @@ MRIO <- function(Z, Y, VA) {
   if (!inherits(VA, "MatrixEntry")) {
     stop("Argument 'VA' must be a MatrixEntry object.", call. = FALSE)
   }
-  
+  if (!is.null(X) && !inherits(X, "SeriesEntry") && !(is.numeric(X) && is.null(dim(X)))) {
+    stop("Argument 'X' must be NULL, a SeriesEntry, or a numeric vector.", call. = FALSE)
+  }
+
   get_julia_connection()
-  
+
   res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.MRIO", Z = unwrap_julia_object(Z), Y = unwrap_julia_object(Y), VA = unwrap_julia_object(VA))
+    if (is.null(X)) {
+      JuliaConnectoR::juliaCall(
+        "Juliora.MRIO",
+        Z = unwrap_julia_object(Z),
+        Y = unwrap_julia_object(Y),
+        VA = unwrap_julia_object(VA)
+      )
+    } else {
+      x_arg <- if (inherits(X, "SeriesEntry")) unwrap_julia_object(X) else as.numeric(X)
+      JuliaConnectoR::juliaCall(
+        "Juliora.MRIO",
+        Z = unwrap_julia_object(Z),
+        Y = unwrap_julia_object(Y),
+        VA = unwrap_julia_object(VA),
+        X = x_arg
+      )
+    }
   }, error = function(e) {
     stop("Julia Error: ", e$message, call. = FALSE)
   })
-  
+
   wrap_julia_object(res)
 }
 
@@ -1404,12 +1424,26 @@ filter.MRIO <- function(.data, ..., .dims = 1) {
   if (.dims == 1) {
     new_Z <- .data$Z[mask, ]
     new_Y <- .data$Y[mask, ]
-    new_VA <- .data$VA[, mask]
-    res <- JuliaConnectoR::juliaCall("Juliora.MRIO", Z = unwrap_julia_object(new_Z), Y = unwrap_julia_object(new_Y), VA = unwrap_julia_object(new_VA))
+    new_VA <- .data$VA
+    new_X <- .data$X
+    res <- JuliaConnectoR::juliaCall(
+      "Juliora.MRIO",
+      Z = unwrap_julia_object(new_Z),
+      Y = unwrap_julia_object(new_Y),
+      VA = unwrap_julia_object(new_VA),
+      X = unwrap_julia_object(new_X)
+    )
   } else {
     new_Z <- .data$Z[, mask]
     new_VA <- .data$VA[, mask]
-    res <- JuliaConnectoR::juliaCall("Juliora.MRIO", Z = unwrap_julia_object(new_Z), Y = unwrap_julia_object(.data$Y), VA = unwrap_julia_object(new_VA))
+    new_X <- .data$X[mask]
+    res <- JuliaConnectoR::juliaCall(
+      "Juliora.MRIO",
+      Z = unwrap_julia_object(new_Z),
+      Y = unwrap_julia_object(.data$Y),
+      VA = unwrap_julia_object(new_VA),
+      X = unwrap_julia_object(new_X)
+    )
   }
   wrap_julia_object(res)
 }

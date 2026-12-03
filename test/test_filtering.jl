@@ -207,7 +207,7 @@ end
 @testset "Base.filter over AbstractMatrixEntry (Leontief)" begin
     idx = DataFrame(K = ["a", "b"], G = ["x", "y"])
     a = IO.MatrixEntry([0.2 0.1; 0.3 0.2], idx, idx)
-    lf = IO.calculate_leontief_factorization(a)
+    lf = IO.LeontiefFactorization(a)
 
     # filter extends to AbstractMatrixEntry, materializing a MatrixEntry.
     fr = filter(row -> row.G == "x", lf; dims = 1)
@@ -227,7 +227,7 @@ end
 @testset "drop over AbstractMatrixEntry (Leontief)" begin
     idx = DataFrame(K = ["a", "b"], G = ["x", "y"])
     a = IO.MatrixEntry([0.2 0.1; 0.3 0.2], idx, idx)
-    lf = IO.calculate_leontief_factorization(a)
+    lf = IO.LeontiefFactorization(a)
 
     # Non-mutating drop works through the cached inverse.
     d = drop(lf, (G = "x",); dims = 1)

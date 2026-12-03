@@ -33,7 +33,7 @@ using Mmap
 using Parsers
 using XLSX
 using JLD2
-import ..Juliora: MRIO, MatrixEntry, SeriesEntry, EnvironmentalExtension, calculate_leontief_factorization, calculate_technical_coefficients
+import ..Juliora: MRIO, MatrixEntry, SeriesEntry, EnvironmentalExtension, LeontiefFactorization, _compute_coefficients!
 
 export ParserError, ParserWarning, parse_gloria, parse_gloria_sut, save_gloria_cache, load_gloria_cache, is_gloria_cache_path, is_gloria_zip_path, _construct_IO
 
@@ -1056,10 +1056,12 @@ function _build_mrio_entries(matrices, t_row_indices::DataFrame, fd_col_indices:
     X_entry = SeriesEntry(matrices.output, t_row_indices)
 
     @info "Calculating Leontief"
-    L_entry = calculate_leontief_factorization(A_entry)
+    L_entry = LeontiefFactorization(A_entry)
 
     F_entry = MatrixEntry(matrices.Q, t_row_indices, sat_df)
-    A_env = calculate_technical_coefficients(F_entry, matrices.output)
+    env_a_data = Matrix{Float64}(undef, size(matrices.Q))
+    _compute_coefficients!(env_a_data, matrices.Q, matrices.output)
+    A_env = MatrixEntry(env_a_data, t_row_indices, sat_df)
     env_entry = EnvironmentalExtension(F_entry, A_env)
 
     return (A = A_entry, T = T_entry, VA = VA_entry, FD = FD_entry, L = L_entry, X = X_entry, env = env_entry)

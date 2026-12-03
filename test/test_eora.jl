@@ -69,7 +69,9 @@ function filter_eora(
         eora.VA.row_indices
     )
 
-    return MRIO(Z = filtered_Z, Y = filtered_Y, VA = filtered_VA)
+    filtered_X = SeriesEntry(eora.X.data[col_mask], eora.Z.col_indices[col_mask, :])
+
+    return MRIO(Z = filtered_Z, Y = filtered_Y, VA = filtered_VA, X = filtered_X)
 end
 
 # Analysis functions
@@ -460,15 +462,18 @@ end
         @test nrow(df) == 2
     end
 
-    @testset "non-square system has no L and no env" begin
-        z = IO.MatrixEntry([10.0 2.0 3.0; 4.0 5.0 6.0], DataFrame(CountryCode = ["USA", "CHN", "DEU"]), sec_idx)
+    @testset "non-square system requires X and has no L or env" begin
+        col_idx = DataFrame(CountryCode = ["USA", "CHN", "DEU"])
+        z = IO.MatrixEntry([10.0 2.0 3.0; 4.0 5.0 6.0], col_idx, sec_idx)
         y = IO.MatrixEntry(reshape([5.0, 6.0], 2, 1), DataFrame(Category = ["HH"]), sec_idx)
-        va = IO.MatrixEntry([2.0 3.0 1.0], DataFrame(CountryCode = ["USA", "CHN", "DEU"]), va_idx)
-        m = MRIO(Z = z, Y = y, VA = va)
+        va = IO.MatrixEntry([2.0 3.0 1.0], col_idx, va_idx)
+        @test_throws ArgumentError MRIO(Z = z, Y = y, VA = va)
+
+        m = @test_logs MRIO(Z = z, Y = y, VA = va, X = [20.0, 10.0, 30.0])
         @test m.env === nothing
         @test m.L === nothing
-        @test m.X.data == zeros(3)
-        @test m.A.data == z.data  # zero output guard keeps raw flows
+        @test m.X.data == [20.0, 10.0, 30.0]
+        @test m.A.data ≈ [0.5 0.2 0.1; 0.2 0.5 0.2]
         @test_throws ArgumentError environmental_impact(m, [1.0, 2.0, 3.0])
         @test_throws ArgumentError induced_production(m)
     end
@@ -483,21 +488,18 @@ end
         @test_throws DimensionMismatch MRIO(Z = z, Y = y, VA = va_bad)
     end
 
-    @testset "zero-output sectors warn but keep raw flows" begin
-        z = IO.MatrixEntry([10.0 2.0; 3.0 15.0], sec_idx, sec_idx)
-        a = @test_logs (:warn,) IO.calculate_technical_coefficients(z, [10.0, 0.0])
-        @test a.data[:, 2] == [2.0, 15.0]
-        @test_logs IO.calculate_technical_coefficients(z, [10.0, 20.0])
-        # Opt-out silences the warning without changing the numbers
-        a_quiet = @test_logs IO.calculate_technical_coefficients(z, [10.0, 0.0]; warn_zero_output = false)
-        @test a_quiet.data == a.data
-        # Non-square kwargs construction uses a deliberate all-zero placeholder
-        # output, so it must not warn
-        z_ns = IO.MatrixEntry([10.0 2.0 3.0; 4.0 5.0 6.0], DataFrame(CountryCode = ["USA", "CHN", "DEU"]), sec_idx)
-        y_ns = IO.MatrixEntry(reshape([5.0, 6.0], 2, 1), DataFrame(Category = ["HH"]), sec_idx)
-        va_ns = IO.MatrixEntry([2.0 3.0 1.0], DataFrame(CountryCode = ["USA", "CHN", "DEU"]), va_idx)
-        m_ns = @test_logs MRIO(Z = z_ns, Y = y_ns, VA = va_ns)
-        @test m_ns.A.data == z_ns.data
+    @testset "zero-output sectors warn once and set coefficients to 0" begin
+        z = IO.MatrixEntry([10.0 2.0; 0.0 0.0], sec_idx, sec_idx)
+        y = IO.MatrixEntry([5.0 5.0; 0.0 0.0], fd_idx, sec_idx)
+        va = IO.MatrixEntry([2.0 0.0], sec_idx, va_idx)
+        m = @test_logs (:warn, r"1 of 2 sectors have zero total output") MRIO(Z = z, Y = y, VA = va)
+        @test m.X.data == [22.0, 0.0]
+        @test m.A.data[:, 1] ≈ [10.0 / 22.0, 0.0]
+        @test m.A.data[:, 2] == [0.0, 0.0]
+
+        z_pos = IO.MatrixEntry([10.0 2.0; 3.0 15.0], sec_idx, sec_idx)
+        y_pos = IO.MatrixEntry([5.0 1.0; 2.0 8.0], fd_idx, sec_idx)
+        @test_logs MRIO(Z = z_pos, Y = y_pos, VA = va)
     end
 
     @testset "Eora path validation" begin
@@ -548,6 +550,47 @@ end
         @test size(e1.FD.data) == (2, 2)
         @test size(e1.env.F.data) == (1, 2)
         @test e2.T.data == e1.T.data
+        # Lazy L: not factored until first use
+        @test e1.L.factorization_cache[] === nothing
+        @test solve_leontief(e1.L, [1.0, 1.0]) ≈ (I - e1.A.data) \ [1.0, 1.0]
+        @test e1.L.factorization_cache[] !== nothing
+    end
+
+    # ROW dropping and zero-output rule through Eora -> assemble_mrio!
+    mktempdir() do dir
+        open(joinpath(dir, "T.txt"), "w") do io
+            write(io, "10.0,2.0,99.0\n0.0,0.0,99.0\n99.0,99.0,99.0\n")
+        end
+        open(joinpath(dir, "VA.txt"), "w") do io
+            write(io, "5.0,0.0,1.0\n")
+        end
+        open(joinpath(dir, "FD.txt"), "w") do io
+            write(io, "8.0,2.0,99.0\n0.0,0.0,99.0\n99.0,99.0,99.0\n")
+        end
+        open(joinpath(dir, "labels_T.txt"), "w") do io
+            write(io, "1\tUSA\tAgr\tPrimary\n2\tCHN\tMan\tSecondary\n3\tROW\tOther\tOther\n")
+        end
+        open(joinpath(dir, "labels_VA.txt"), "w") do io
+            write(io, "1\tCompensation\n")
+        end
+        open(joinpath(dir, "labels_FD.txt"), "w") do io
+            write(io, "1\tUSA\tHH\tC1\n2\tCHN\tHH\tC2\n3\tROW\tHH\tC3\n")
+        end
+        open(joinpath(dir, "Q.txt"), "w") do io
+            write(io, "4.0,7.0,99.0\n")
+        end
+        open(joinpath(dir, "labels_Q.txt"), "w") do io
+            write(io, "CO2\tFossil\n")
+        end
+
+        e = @test_logs (:warn, r"1 of 2 sectors have zero total output") Eora(dir)
+        @test countries(e) == ["USA", "CHN"]
+        @test e.X.data == [22.0, 0.0]
+        @test e.A.data[:, 1] ≈ [10.0 / 22.0, 0.0]
+        @test e.A.data[:, 2] == [0.0, 0.0]
+        @test e.env.A.data[:, 1] ≈ [4.0 / 22.0]
+        @test e.env.A.data[:, 2] == [0.0]
+        @test e.L.factorization_cache[] === nothing
     end
 
     mktempdir() do dir
