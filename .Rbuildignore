@@ -9,5 +9,6 @@
 ^(\./)?test(/|$)
 ^(\./)?skills(/|$)
 ^AGENTS\.md$
+^docs$
 ^.*\.Rcheck$
 ^..Rcheck$
