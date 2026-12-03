@@ -145,24 +145,74 @@ abstract type AbstractGloriaElement end
 struct TFile <: AbstractGloriaElement end
 struct YFile <: AbstractGloriaElement end
 struct VAFile <: AbstractGloriaElement end
+struct QFile <: AbstractGloriaElement end
+
+const _ROW_SCAN_MIN_CHUNK = 1 << 20 # 1 MiB minimum chunk for threaded newline search
+
+function _find_newlines_range(raw_bytes::Vector{UInt8}, lo::Int, hi::Int, est::Int = 0)::Vector{Int}
+    starts = Int[]
+    est > 0 && sizehint!(starts, est)
+    chunk = @view raw_bytes[lo:hi]
+    offset = lo - 1
+    pos = 1
+    n = length(chunk)
+    while pos <= n
+        idx = findnext(==(NEW_LINE), chunk, pos)
+        idx === nothing && break
+        push!(starts, offset + idx + 1)
+        pos = idx + 1
+    end
+    return starts
+end
 
 """
-    find_row_starts(raw_bytes::Vector{UInt8})
+    find_row_starts(raw_bytes::Vector{UInt8}, est_rows::Integer = 0)
 
 Scans raw byte vectors for newline delimiters to map out matrix coordinate rows.
+Uses a chunked, threaded `memchr`-backed newline search for large buffers.
 """
-function find_row_starts(raw_bytes::Vector{UInt8}, est_rows::Integer = 0)
+function find_row_starts(raw_bytes::Vector{UInt8}, est_rows::Integer = 0)::Vector{Int}
     len = length(raw_bytes)
-    row_starts = Int[]
-    est_rows > 0 && sizehint!(row_starts, Int(est_rows))
+    len == 0 && return Int[]
+    scan_end = len - 1
+    scan_end < 1 && return Int[1]
 
-    if len > 0
-        push!(row_starts, 1)
+    nchunks = min(Threads.nthreads(), max(1, scan_end ÷ _ROW_SCAN_MIN_CHUNK))
+    if nchunks <= 1
+        row_starts = Int[1]
+        est_rows > 1 && sizehint!(row_starts, Int(est_rows))
+        chunk = @view raw_bytes[1:scan_end]
+        pos = 1
+        while pos <= scan_end
+            idx = findnext(==(NEW_LINE), chunk, pos)
+            idx === nothing && break
+            push!(row_starts, idx + 1)
+            pos = idx + 1
+        end
+        return row_starts
     end
 
-    @inbounds for pos in 1:(len - 1)
-        if raw_bytes[pos] == NEW_LINE # '\n'
-            push!(row_starts, pos + 1)
+    est_per_chunk = est_rows > 0 ? cld(Int(est_rows), nchunks) : 0
+    tasks = Vector{Task}(undef, nchunks)
+    for c in 1:nchunks
+        lo = div((c - 1) * scan_end, nchunks) + 1
+        hi = div(c * scan_end, nchunks)
+        tasks[c] = Threads.@spawn _find_newlines_range(raw_bytes, lo, hi, est_per_chunk)
+    end
+    parts = [fetch(t)::Vector{Int} for t in tasks]
+
+    total = 1
+    for p in parts
+        total += length(p)
+    end
+    row_starts = Vector{Int}(undef, total)
+    @inbounds row_starts[1] = 1
+    cursor = 2
+    for p in parts
+        np = length(p)
+        if np > 0
+            copyto!(row_starts, cursor, p, 1, np)
+            cursor += np
         end
     end
     return row_starts
@@ -234,255 +284,537 @@ function count_first_row_columns(raw_data::Vector{UInt8}, delim_byte::UInt8)::In
     return ncols
 end
 
-function count_rows(raw_data::Vector{UInt8})::Int
-    len = length(raw_data)
-    nrows = 0
-    @inbounds for pos in 1:len
-        raw_data[pos] == NEW_LINE && (nrows += 1)
+"""
+    TableLayout{K}
+
+Precomputed `Int32` row and column index tables driving [`scan_table!`](@ref).
+
+- `nrows`, `ncols`: expected input CSV dimensions.
+- `row_dest[i]`: destination index in `1:K`, or `0` to skip row `i` (column
+  count validation still runs on skipped rows).
+- `row_local[i]`: target row index in destination `row_dest[i]` (`0` when
+  skipped).
+- `col_local[d][j]`: target column index in destination `d` for input column
+  `j`, or `0` to skip field `(i, j)`.
+- `row_labels`, `col_labels`, `n_sectors`: optional metadata used only when
+  formatting off-diagonal supply [`ParserError`](@ref) messages.
+"""
+struct TableLayout{K}
+    nrows::Int
+    ncols::Int
+    row_dest::Vector{Int32}
+    row_local::Vector{Int32}
+    col_local::NTuple{K, Vector{Int32}}
+    row_labels::Union{Nothing, Vector{String}}
+    col_labels::Union{Nothing, Vector{String}}
+    n_sectors::Int
+end
+
+function TableLayout(
+        nrows::Integer,
+        ncols::Integer,
+        row_dest::AbstractVector{<:Integer},
+        row_local::AbstractVector{<:Integer},
+        col_local::NTuple{K, AbstractVector{<:Integer}};
+        row_labels::Union{Nothing, Vector{String}} = nothing,
+        col_labels::Union{Nothing, Vector{String}} = nothing,
+        n_sectors::Integer = 0,
+    ) where {K}
+    (nrows < 0 || ncols < 0) && throw(ArgumentError("nrows and ncols must be non-negative"))
+    length(row_dest) == nrows ||
+        throw(ArgumentError("row_dest length ($(length(row_dest))) must equal nrows ($nrows)"))
+    length(row_local) == nrows ||
+        throw(ArgumentError("row_local length ($(length(row_local))) must equal nrows ($nrows)"))
+    for (d, cm) in enumerate(col_local)
+        length(cm) == ncols ||
+            throw(ArgumentError("col_local[$d] length ($(length(cm))) must equal ncols ($ncols)"))
     end
-    if len > 0 && raw_data[end] != NEW_LINE
-        nrows += 1
+    return TableLayout{K}(
+        Int(nrows),
+        Int(ncols),
+        Int32.(row_dest),
+        Int32.(row_local),
+        ntuple(d -> Int32.(col_local[d]), Val(K)),
+        row_labels,
+        col_labels,
+        Int(n_sectors),
+    )
+end
+
+function TableLayout(
+        nrows::Integer,
+        ncols::Integer,
+        row_dest::AbstractVector{<:Integer},
+        row_local::AbstractVector{<:Integer},
+        col_local::AbstractVector{<:Integer};
+        row_labels::Union{Nothing, Vector{String}} = nothing,
+        col_labels::Union{Nothing, Vector{String}} = nothing,
+        n_sectors::Integer = 0,
+    )
+    return TableLayout(
+        nrows, ncols, row_dest, row_local, (col_local,);
+        row_labels = row_labels, col_labels = col_labels, n_sectors = n_sectors,
+    )
+end
+
+function _industry_col_map(n_regions::Int, n_sectors::Int)::Vector{Int32}
+    ncols = 2 * n_regions * n_sectors
+    col_map = zeros(Int32, ncols)
+    local_idx = Int32(0)
+    @inbounds for r in 0:(n_regions - 1)
+        base = 2 * r * n_sectors
+        for s in 1:n_sectors
+            local_idx += Int32(1)
+            col_map[base + s] = local_idx
+        end
     end
-    return nrows
+    return col_map
 end
 
-function industry_mask(n_regions::Integer, n_sectors::Integer)::Vector{Bool}
-    return repeat([fill(true, n_sectors); fill(false, n_sectors)], n_regions)
+function _product_col_map(n_regions::Int, n_sectors::Int)::Vector{Int32}
+    ncols = 2 * n_regions * n_sectors
+    col_map = zeros(Int32, ncols)
+    local_idx = Int32(0)
+    @inbounds for r in 0:(n_regions - 1)
+        base = (2 * r + 1) * n_sectors
+        for s in 1:n_sectors
+            local_idx += Int32(1)
+            col_map[base + s] = local_idx
+        end
+    end
+    return col_map
 end
 
-function global_to_local_industry(global_idx::Int, n_sectors::Int)
-    region = (global_idx - 1) ÷ (2 * n_sectors)
-    rem = (global_idx - 1) % (2 * n_sectors)
+"""Build the [`TableLayout`](@ref) for a GLORIA T (Supply-Use) table.
 
-    return (region * n_sectors) + rem + 1
+Destination 1 receives supply entries (`industry` rows × `product` columns,
+stored diagonally in `Diagonal(g)`); destination 2 receives use entries
+(`product` rows × `industry` columns, stored densely in `U`).
+"""
+function t_layout(
+        n_regions::Integer,
+        n_sectors::Integer;
+        row_labels::Union{Nothing, Vector{String}} = nothing,
+        col_labels::Union{Nothing, Vector{String}} = nothing,
+    )::TableLayout{2}
+    nr = Int(n_regions)
+    ns = Int(n_sectors)
+    (nr < 0 || ns < 0) && throw(ArgumentError("n_regions and n_sectors must be non-negative"))
+    n = 2 * nr * ns
+    row_dest = Vector{Int32}(undef, n)
+    row_local = Vector{Int32}(undef, n)
+    local_idx = Int32(0)
+    @inbounds for r in 0:(nr - 1)
+        ind_base = 2 * r * ns
+        prod_base = ind_base + ns
+        for s in 1:ns
+            local_idx += Int32(1)
+            row_dest[ind_base + s] = Int32(1)
+            row_local[ind_base + s] = local_idx
+            row_dest[prod_base + s] = Int32(2)
+            row_local[prod_base + s] = local_idx
+        end
+    end
+    col_local = (_product_col_map(nr, ns), _industry_col_map(nr, ns))
+    return TableLayout{2}(n, n, row_dest, row_local, col_local, row_labels, col_labels, ns)
 end
 
-function global_to_local_product(global_idx::Int, n_sectors::Int)
-    region = (global_idx - 1) ÷ (2 * n_sectors)
-    rem = (global_idx - 1) % (2 * n_sectors)
-
-    return (region * n_sectors) + (rem - n_sectors) + 1
+"""Build the [`TableLayout`](@ref) for a GLORIA Y (final-demand) table."""
+function y_layout(n_regions::Integer, n_sectors::Integer, ncols::Integer)::TableLayout{1}
+    nr = Int(n_regions)
+    ns = Int(n_sectors)
+    nc = Int(ncols)
+    (nr < 0 || ns < 0 || nc < 0) && throw(ArgumentError("n_regions, n_sectors, and ncols must be non-negative"))
+    nrows = 2 * nr * ns
+    row_dest = zeros(Int32, nrows)
+    row_local = zeros(Int32, nrows)
+    local_idx = Int32(0)
+    @inbounds for r in 0:(nr - 1)
+        prod_base = (2 * r + 1) * ns
+        for s in 1:ns
+            local_idx += Int32(1)
+            row_dest[prod_base + s] = Int32(1)
+            row_local[prod_base + s] = local_idx
+        end
+    end
+    col_local = (collect(Int32, 1:nc),)
+    return TableLayout{1}(nrows, nc, row_dest, row_local, col_local, nothing, nothing, ns)
 end
 
-function parse(::TFile, raw_bytes::Vector{UInt8}; delim::Char = ',', n_regions::Integer = N_REGIONS, n_sectors::Integer = N_SECTORS, fname::String = "T")
-    (n_regions < 0 || n_sectors < 0) && throw(ArgumentError("n_regions and n_sectors must be non-negative"))
+"""Build the [`TableLayout`](@ref) for a GLORIA VA (value-added) table."""
+function va_layout(nrows::Integer, n_regions::Integer, n_sectors::Integer)::TableLayout{1}
+    m = Int(nrows)
+    nr = Int(n_regions)
+    ns = Int(n_sectors)
+    (m < 0 || nr < 0 || ns < 0) && throw(ArgumentError("nrows, n_regions, and n_sectors must be non-negative"))
+    ncols = 2 * nr * ns
+    row_dest = fill(Int32(1), m)
+    row_local = collect(Int32, 1:m)
+    col_local = (_industry_col_map(nr, ns),)
+    return TableLayout{1}(m, ncols, row_dest, row_local, col_local, nothing, nothing, ns)
+end
+
+"""Build the [`TableLayout`](@ref) for a GLORIA Q (satellite) table."""
+function q_layout(nrows::Integer, n_regions::Integer, n_sectors::Integer)::TableLayout{1}
+    return va_layout(nrows, n_regions, n_sectors)
+end
+
+function _format_sut_label(labels::Union{Nothing, Vector{String}}, local_idx::Int, n_sectors::Int, kind::String)::String
+    if labels !== nothing && 1 <= local_idx <= length(labels)
+        return labels[local_idx]
+    elseif n_sectors > 0
+        region = (local_idx - 1) ÷ n_sectors + 1
+        sector = (local_idx - 1) % n_sectors + 1
+        return "$kind $local_idx (region $region, sector $sector)"
+    else
+        return "$kind $local_idx"
+    end
+end
+
+@noinline function _throw_offdiag_supply(
+        fname::String,
+        i::Int,
+        j::Int,
+        local_i::Int,
+        local_j::Int,
+        v::Float64,
+        layout::TableLayout,
+    )
+    rlabel = _format_sut_label(layout.row_labels, local_i, layout.n_sectors, "industry")
+    clabel = _format_sut_label(layout.col_labels, local_j, layout.n_sectors, "product")
+    throw(ParserError("$fname row $i ($rlabel), col $j ($clabel): non-zero off-diagonal supply entry $v"))
+end
+
+@inline function _write_cell!(
+        M::Matrix{Float64},
+        local_i::Int,
+        local_j::Int,
+        v::Float64,
+        ::String,
+        ::Int,
+        ::Int,
+        ::TableLayout,
+    )
+    @inbounds M[local_i, local_j] = v
+    return nothing
+end
+
+@inline function _write_cell!(
+        D::Diagonal{Float64, Vector{Float64}},
+        local_i::Int,
+        local_j::Int,
+        v::Float64,
+        fname::String,
+        i::Int,
+        j::Int,
+        layout::TableLayout,
+    )
+    if local_i == local_j
+        @inbounds D.diag[local_i] = v
+    else
+        _throw_offdiag_supply(fname, i, j, local_i, local_j, v, layout)
+    end
+    return nothing
+end
+
+function _scan_row!(
+        target::D,
+        col_map::Union{Nothing, Vector{Int32}},
+        raw_bytes::Vector{UInt8},
+        row_start::Int,
+        row_end::Int,
+        local_i::Int,
+        ncols::Int,
+        delim_byte::UInt8,
+        opts::Parsers.Options,
+        fname::String,
+        i::Int,
+        layout::TableLayout,
+    ) where {D}
+    pos = row_start
+    row_view = @view raw_bytes[1:(row_end - 1)]
+    for j in 1:ncols
+        if pos >= row_end
+            # A row ending in a delimiter (or a wholly empty first
+            # field) still holds one final empty field -> 0.0.
+            if pos == row_end && (j == 1 || @inbounds(raw_bytes[pos - 1]) == delim_byte)
+                pos += 1
+                continue
+            end
+            throw(ParserError("$fname row $i: expected $ncols fields, found $(j - 1)"))
+        end
+        @inbounds b = raw_bytes[pos]
+        if b == delim_byte
+            # Empty field -> 0.0, advance exactly one delimiter.
+            pos += 1
+            continue
+        end
+        if b == 0x30
+            if pos + 1 < row_end && @inbounds(raw_bytes[pos + 1]) == delim_byte
+                pos += 2
+                continue
+            elseif pos + 3 < row_end && delim_byte != 0x2e &&
+                    @inbounds(raw_bytes[pos + 1]) == 0x2e &&
+                    @inbounds(raw_bytes[pos + 2]) == 0x30 &&
+                    @inbounds(raw_bytes[pos + 3]) == delim_byte
+                pos += 4
+                continue
+            end
+        end
+        local_j = col_map === nothing ? Int32(0) : @inbounds(col_map[j])
+        if local_j == Int32(0)
+            idx = findnext(==(delim_byte), row_view, pos)
+            fend = idx === nothing ? row_end : idx
+            pos = fend + 1
+            continue
+        end
+        fend = _field_end(raw_bytes, pos, row_end, delim_byte)
+        v = _parse_field_value(raw_bytes, pos, fend, opts)
+        if v != 0.0
+            _write_cell!(target, local_i, Int(local_j), v, fname, i, j, layout)
+        end
+        pos = fend + 1
+    end
+    _check_row_trailing(raw_bytes, pos, row_end, delim_byte, fname, i, ncols)
+    return nothing
+end
+
+@inline function _dispatch_row!(
+        dests::Tuple,
+        col_locals::Tuple,
+        d::Int32,
+        idx::Int,
+        raw_bytes::Vector{UInt8},
+        row_start::Int,
+        row_end::Int,
+        local_i::Int,
+        ncols::Int,
+        delim_byte::UInt8,
+        opts::Parsers.Options,
+        fname::String,
+        i::Int,
+        layout::TableLayout,
+    )
+    if d == idx
+        _scan_row!(
+            first(dests), first(col_locals), raw_bytes, row_start, row_end,
+            local_i, ncols, delim_byte, opts, fname, i, layout,
+        )
+    else
+        _dispatch_row!(
+            Base.tail(dests), Base.tail(col_locals), d, idx + 1, raw_bytes, row_start, row_end,
+            local_i, ncols, delim_byte, opts, fname, i, layout,
+        )
+    end
+    return nothing
+end
+
+@inline function _dispatch_row!(
+        ::Tuple{},
+        ::Tuple{},
+        d::Int32,
+        ::Int,
+        ::Vector{UInt8},
+        ::Int,
+        ::Int,
+        ::Int,
+        ::Int,
+        ::UInt8,
+        ::Parsers.Options,
+        ::String,
+        i::Int,
+        ::TableLayout,
+    )
+    throw(ArgumentError("TableLayout row $i references out-of-range destination $d"))
+end
+
+"""
+    scan_table!(dest, raw_bytes::Vector{UInt8}, layout::TableLayout; delim=',', fname="table", row_starts=nothing)
+
+Scan an unquoted, delimiter-separated GLORIA CSV byte buffer into one or more
+pre-zeroed destination matrices (`Matrix{Float64}` or `Diagonal{Float64, Vector{Float64}}`)
+according to `layout`.
+
+`dest` may be a single destination matrix when `layout isa TableLayout{1}` or a
+`K`-tuple of destinations when `layout isa TableLayout{K}`. Returns `dest`.
+"""
+function scan_table!(
+        dest::Tuple,
+        raw_bytes::Vector{UInt8},
+        layout::TableLayout{K};
+        delim::Char = ',',
+        fname::String = "table",
+        row_starts::Union{Nothing, Vector{Int}} = nothing,
+    ) where {K}
+    length(dest) == K ||
+        throw(ArgumentError("Expected $K destination(s) for TableLayout{$K}, got $(length(dest))"))
     len = length(raw_bytes)
-    if len == 0
-        return (zeros(0, 0), zeros(0, 0))
+    nrows = layout.nrows
+    if nrows == 0 && len == 0
+        return dest
     end
-    ncols = n_sectors * n_regions * 2
-    nrows = ncols
-    row_starts = find_row_starts(raw_bytes, cld(len, 2 * ncols + 2))
-    length(row_starts) == nrows ||
-        throw(ParserError("$fname: expected $nrows rows (2 x $n_regions regions x $n_sectors sectors), found $(length(row_starts))"))
+
+    rs = row_starts === nothing ? find_row_starts(raw_bytes, nrows) : row_starts
+    length(rs) == nrows ||
+        throw(ParserError("$fname: expected $nrows rows, found $(length(rs))"))
 
     delim_byte = UInt8(delim)
     opts = Parsers.Options(delim = delim)
     bom = _bom_offset(raw_bytes)
+    last_row_end = (len > 0 && @inbounds(raw_bytes[len]) == NEW_LINE) ? len : len + 1
 
-    S = zeros(n_sectors * n_regions, n_sectors * n_regions)
-    U = zeros(n_sectors * n_regions, n_sectors * n_regions)
+    ncols = layout.ncols
+    row_dest = layout.row_dest
+    row_local = layout.row_local
+    col_local = layout.col_local
 
-    ind_mask = industry_mask(n_regions, n_sectors)
-
+    err_flag = Threads.Atomic{Bool}(false)
+    err_lock = ReentrantLock()
     row_err = Ref{Union{Nothing, ParserError}}(nothing)
+
     Threads.@threads for i in 1:nrows
-        row_err[] !== nothing && continue
+        err_flag[] && continue
         try
-            row_end = i < nrows ? row_starts[i + 1] - 1 : len + 1
-            pos = row_starts[i] + (i == 1 ? bom : 0)
-            is_ind_i = ind_mask[i]
-
-            # Pre-calculate row local destination based on identity
-            local_i = is_ind_i ?
-                global_to_local_industry(i, n_sectors) :
-                global_to_local_product(i, n_sectors)
-
-            for j in 1:ncols
-                if pos >= row_end
-                    # A row ending in a delimiter (or a wholly empty first
-                    # field) still holds one final empty field -> 0.0.
-                    if pos == row_end && (j == 1 || raw_bytes[pos - 1] == delim_byte)
-                        pos += 1
-                        continue
-                    end
-                    throw(ParserError("$fname row $i: expected $ncols fields, found $(j - 1)"))
-                end
-                @inbounds b = raw_bytes[pos]
-                if b == delim_byte
-                    # Empty field -> 0.0, advance exactly one delimiter.
-                    pos += 1
-                    continue
-                end
-                fend = _field_end(raw_bytes, pos, row_end, delim_byte)
-
-                is_ind_j = ind_mask[j]
-                if (is_ind_i && is_ind_j) || (!is_ind_i && !is_ind_j)
-                    pos = fend + 1
-                    continue
-                end
-
-                v = _parse_field_value(raw_bytes, pos, fend, opts)
-                if v != 0.0
-                    if is_ind_i  # Industry row, Product col -> Matrix S
-                        @inbounds S[local_i, global_to_local_product(j, n_sectors)] = v
-                    else         # Product row, Industry col -> Matrix U
-                        @inbounds U[local_i, global_to_local_industry(j, n_sectors)] = v
-                    end
-                end
-                pos = fend + 1
+            row_end = i < nrows ? @inbounds(rs[i + 1]) - 1 : last_row_end
+            row_start = @inbounds(rs[i]) + (i == 1 ? bom : 0)
+            d = @inbounds row_dest[i]
+            if d == Int32(0)
+                _scan_row!(
+                    nothing, nothing, raw_bytes, row_start, row_end,
+                    0, ncols, delim_byte, opts, fname, i, layout,
+                )
+            else
+                local_i = Int(@inbounds row_local[i])
+                _dispatch_row!(
+                    dest, col_local, d, 1, raw_bytes, row_start, row_end,
+                    local_i, ncols, delim_byte, opts, fname, i, layout,
+                )
             end
-            _check_row_trailing(raw_bytes, pos, row_end, delim_byte, fname, i, ncols)
         catch e
             e isa ParserError || rethrow()
-            row_err[] === nothing && (row_err[] = e)
+            @lock err_lock begin
+                if row_err[] === nothing
+                    row_err[] = e
+                    err_flag[] = true
+                end
+            end
         end
     end
     row_err[] !== nothing && throw(row_err[])
 
+    return dest
+end
+
+function scan_table!(
+        dest::AbstractMatrix{Float64},
+        raw_bytes::Vector{UInt8},
+        layout::TableLayout{1};
+        delim::Char = ',',
+        fname::String = "table",
+        row_starts::Union{Nothing, Vector{Int}} = nothing,
+    )
+    scan_table!((dest,), raw_bytes, layout; delim = delim, fname = fname, row_starts = row_starts)
+    return dest
+end
+
+function parse(
+        ::TFile,
+        raw_bytes::Vector{UInt8};
+        delim::Char = ',',
+        n_regions::Integer = N_REGIONS,
+        n_sectors::Integer = N_SECTORS,
+        fname::String = "T",
+        row_starts::Union{Nothing, Vector{Int}} = nothing,
+        row_labels::Union{Nothing, Vector{String}} = nothing,
+        col_labels::Union{Nothing, Vector{String}} = nothing,
+    )::Tuple{Diagonal{Float64, Vector{Float64}}, Matrix{Float64}}
+    (n_regions < 0 || n_sectors < 0) && throw(ArgumentError("n_regions and n_sectors must be non-negative"))
+    isempty(raw_bytes) && return (Diagonal(Float64[]), zeros(0, 0))
+
+    layout = t_layout(n_regions, n_sectors; row_labels = row_labels, col_labels = col_labels)
+    rs = row_starts === nothing ? find_row_starts(raw_bytes, layout.nrows) : row_starts
+    length(rs) == layout.nrows ||
+        throw(ParserError("$fname: expected $(layout.nrows) rows (2 x $n_regions regions x $n_sectors sectors), found $(length(rs))"))
+
+    n = Int(n_regions) * Int(n_sectors)
+    S = Diagonal(zeros(Float64, n))
+    U = zeros(Float64, n, n)
+    scan_table!((S, U), raw_bytes, layout; delim = delim, fname = fname, row_starts = rs)
     return (S, U)
 end
 
-function parse(::VAFile, raw_data::Vector{UInt8}; delim::Char = ',', n_regions::Integer = N_REGIONS, n_sectors::Integer = N_SECTORS, fname::String = "VA")
+function parse(
+        ::VAFile,
+        raw_data::Vector{UInt8};
+        delim::Char = ',',
+        n_regions::Integer = N_REGIONS,
+        n_sectors::Integer = N_SECTORS,
+        fname::String = "VA",
+        row_starts::Union{Nothing, Vector{Int}} = nothing,
+    )::Matrix{Float64}
     (n_regions < 0 || n_sectors < 0) && throw(ArgumentError("n_regions and n_sectors must be non-negative"))
-    len = length(raw_data)
-    if len == 0
-        return zeros(0, 0)
-    end
-    opts = Parsers.Options(delim = delim)
+    isempty(raw_data) && return zeros(0, 0)
 
-    # Determine structural column count from the initial data row using the detected delimiter
     delim_byte = UInt8(delim)
-    ncols_expected = 2 * n_regions * n_sectors
+    ncols_expected = 2 * Int(n_regions) * Int(n_sectors)
     ncols = count_first_row_columns(raw_data, delim_byte)
     ncols == ncols_expected ||
         throw(ParserError("$fname: expected $ncols_expected columns (2 x $n_regions regions x $n_sectors sectors), found $ncols"))
 
-    row_starts = find_row_starts(raw_data, cld(len, 2 * ncols + 2))
-    nrows = length(row_starts)
-    bom = _bom_offset(raw_data)
-
-    n_industries = n_regions * n_sectors
-    A = zeros(nrows, n_industries)
-
-    product_mask = .!industry_mask(n_regions, n_sectors)
-
-    row_err = Ref{Union{Nothing, ParserError}}(nothing)
-    Threads.@threads for i in 1:nrows
-        row_err[] !== nothing && continue
-        try
-            row_end = i < nrows ? row_starts[i + 1] - 1 : len + 1
-            pos = row_starts[i] + (i == 1 ? bom : 0)
-            for j in 1:ncols
-                if pos >= row_end
-                    # A row ending in a delimiter (or a wholly empty first
-                    # field) still holds one final empty field -> 0.0.
-                    if pos == row_end && (j == 1 || raw_data[pos - 1] == delim_byte)
-                        pos += 1
-                        continue
-                    end
-                    throw(ParserError("$fname row $i: expected $ncols fields, found $(j - 1)"))
-                end
-                @inbounds b = raw_data[pos]
-                if b == delim_byte
-                    # Empty field -> 0.0, advance exactly one delimiter.
-                    pos += 1
-                    continue
-                end
-                fend = _field_end(raw_data, pos, row_end, delim_byte)
-
-                if product_mask[j]
-                    pos = fend + 1
-                    continue
-                end
-
-                v = _parse_field_value(raw_data, pos, fend, opts)
-                if v != 0.0
-                    @inbounds A[i, global_to_local_industry(j, n_sectors)] = v
-                end
-                pos = fend + 1
-            end
-            _check_row_trailing(raw_data, pos, row_end, delim_byte, fname, i, ncols)
-        catch e
-            e isa ParserError || rethrow()
-            row_err[] === nothing && (row_err[] = e)
-        end
-    end
-    row_err[] !== nothing && throw(row_err[])
-
-    return A
+    rs = row_starts === nothing ? find_row_starts(raw_data, cld(length(raw_data), 2 * ncols + 2)) : row_starts
+    layout = va_layout(length(rs), n_regions, n_sectors)
+    VA = zeros(Float64, layout.nrows, Int(n_regions) * Int(n_sectors))
+    return scan_table!(VA, raw_data, layout; delim = delim, fname = fname, row_starts = rs)
 end
 
-function parse(::YFile, raw_data::Vector{UInt8}; delim::Char = ',', n_regions::Integer = N_REGIONS, n_sectors::Integer = N_SECTORS, fname::String = "Y")
+function parse(
+        ::YFile,
+        raw_data::Vector{UInt8};
+        delim::Char = ',',
+        n_regions::Integer = N_REGIONS,
+        n_sectors::Integer = N_SECTORS,
+        fname::String = "Y",
+        row_starts::Union{Nothing, Vector{Int}} = nothing,
+    )::Matrix{Float64}
     (n_regions < 0 || n_sectors < 0) && throw(ArgumentError("n_regions and n_sectors must be non-negative"))
-    len = length(raw_data)
-    if len == 0
-        return zeros(0, 0)
-    end
-    opts = Parsers.Options(delim = delim)
+    isempty(raw_data) && return zeros(0, 0)
 
-    # Determine structural column count from the initial data row using the detected delimiter
     delim_byte = UInt8(delim)
     ncols = count_first_row_columns(raw_data, delim_byte)
+    rs = row_starts === nothing ? find_row_starts(raw_data, cld(length(raw_data), 2 * ncols + 2)) : row_starts
+    layout = y_layout(n_regions, n_sectors, ncols)
+    length(rs) == layout.nrows ||
+        throw(ParserError("$fname: expected $(layout.nrows) rows (2 x $n_regions regions x $n_sectors sectors), found $(length(rs))"))
 
-    row_starts = find_row_starts(raw_data, cld(len, 2 * ncols + 2))
-    nrows_expected = 2 * n_regions * n_sectors
-    nrows = length(row_starts)
-    nrows == nrows_expected ||
-        throw(ParserError("$fname: expected $nrows_expected rows (2 x $n_regions regions x $n_sectors sectors), found $nrows"))
-    bom = _bom_offset(raw_data)
-
-    n_products = n_regions * n_sectors
-    A = zeros(n_products, ncols)
-
-    ind_mask = industry_mask(n_regions, n_sectors)
-
-    row_err = Ref{Union{Nothing, ParserError}}(nothing)
-    Threads.@threads for i in 1:nrows
-        row_err[] !== nothing && continue
-        try
-            row_end = i < nrows ? row_starts[i + 1] - 1 : len + 1
-            pos = row_starts[i] + (i == 1 ? bom : 0)
-            keep_row = !ind_mask[i]
-            local_i = keep_row ? global_to_local_product(i, n_sectors) : 0
-            for j in 1:ncols
-                if pos >= row_end
-                    # A row ending in a delimiter (or a wholly empty first
-                    # field) still holds one final empty field -> 0.0.
-                    if pos == row_end && (j == 1 || raw_data[pos - 1] == delim_byte)
-                        pos += 1
-                        continue
-                    end
-                    throw(ParserError("$fname row $i: expected $ncols fields, found $(j - 1)"))
-                end
-                @inbounds b = raw_data[pos]
-                if b == delim_byte
-                    # Empty field -> 0.0, advance exactly one delimiter.
-                    pos += 1
-                    continue
-                end
-                fend = _field_end(raw_data, pos, row_end, delim_byte)
-
-                if keep_row
-                    v = _parse_field_value(raw_data, pos, fend, opts)
-                    if v != 0.0
-                        @inbounds A[local_i, j] = v
-                    end
-                end
-                pos = fend + 1
-            end
-            _check_row_trailing(raw_data, pos, row_end, delim_byte, fname, i, ncols)
-        catch e
-            e isa ParserError || rethrow()
-            row_err[] === nothing && (row_err[] = e)
-        end
-    end
-    row_err[] !== nothing && throw(row_err[])
-
-    return A
+    Y = zeros(Float64, Int(n_regions) * Int(n_sectors), ncols)
+    return scan_table!(Y, raw_data, layout; delim = delim, fname = fname, row_starts = rs)
 end
 
-function detect_gloria_dims(y_bytes::Vector{UInt8}, delim::Char = ',')
+function parse(
+        ::QFile,
+        raw_data::Vector{UInt8};
+        delim::Char = ',',
+        n_regions::Integer = N_REGIONS,
+        n_sectors::Integer = N_SECTORS,
+        fname::String = "Q",
+        row_starts::Union{Nothing, Vector{Int}} = nothing,
+    )::Matrix{Float64}
+    (n_regions < 0 || n_sectors < 0) && throw(ArgumentError("n_regions and n_sectors must be non-negative"))
+    isempty(raw_data) && return zeros(0, 0)
+
+    delim_byte = UInt8(delim)
+    ncols_expected = 2 * Int(n_regions) * Int(n_sectors)
+    ncols = count_first_row_columns(raw_data, delim_byte)
+    ncols == ncols_expected ||
+        throw(ParserError("$fname: expected $ncols_expected columns (2 x $n_regions regions x $n_sectors sectors), found $ncols"))
+
+    rs = row_starts === nothing ? find_row_starts(raw_data, cld(length(raw_data), 2 * ncols + 2)) : row_starts
+    layout = q_layout(length(rs), n_regions, n_sectors)
+    Q = zeros(Float64, layout.nrows, Int(n_regions) * Int(n_sectors))
+    return scan_table!(Q, raw_data, layout; delim = delim, fname = fname, row_starts = rs)
+end
+
+function detect_gloria_dims(y_bytes::Vector{UInt8}, delim::Char = ','; y_row_starts::Union{Nothing, Vector{Int}} = nothing)
     delim_byte = UInt8(delim)
     len = length(y_bytes)
     if len == 0
@@ -491,14 +823,14 @@ function detect_gloria_dims(y_bytes::Vector{UInt8}, delim::Char = ',')
     ncols_y = count_first_row_columns(y_bytes, delim_byte)
     n_regions = max(1, ncols_y ÷ 6)
 
-    nrows_y = count_rows(y_bytes)
+    nrows_y = y_row_starts === nothing ? length(find_row_starts(y_bytes)) : length(y_row_starts)
     n_sectors = max(1, nrows_y ÷ (2 * n_regions))
 
     return n_regions, n_sectors
 end
 
 """
-    validate_sut_dims(t_bytes, y_bytes, n_regions, n_sectors, t_file)
+    validate_sut_dims(t_bytes, y_bytes, n_regions, n_sectors, t_file; t_row_starts=nothing, y_row_starts=nothing)
 
 Cross-validate dimensions detected from the Y file against the T file: the Y
 column count must be divisible by 6 final-demand categories per region, the Y
@@ -506,17 +838,25 @@ row count must split evenly over regions, and the T file must hold exactly
 `2 * n_regions * n_sectors` rows and columns. Throws `ParserError` naming the
 offending file (with expected/actual counts) otherwise.
 """
-function validate_sut_dims(t_bytes::Vector{UInt8}, y_bytes::Vector{UInt8}, n_regions::Integer, n_sectors::Integer, t_file::String)
+function validate_sut_dims(
+        t_bytes::Vector{UInt8},
+        y_bytes::Vector{UInt8},
+        n_regions::Integer,
+        n_sectors::Integer,
+        t_file::String;
+        t_row_starts::Union{Nothing, Vector{Int}} = nothing,
+        y_row_starts::Union{Nothing, Vector{Int}} = nothing,
+    )
     delim_byte = UInt8(',')
     y_ncols = count_first_row_columns(y_bytes, delim_byte)
     y_ncols % 6 == 0 ||
         throw(ParserError("Y file has $y_ncols columns, which is not divisible by 6 final-demand categories per region (detected $n_regions regions); the ÷6 FD-category assumption may be wrong"))
-    y_nrows = count_rows(y_bytes)
+    y_nrows = y_row_starts === nothing ? length(find_row_starts(y_bytes)) : length(y_row_starts)
     y_nrows % (2 * n_regions) == 0 ||
         throw(ParserError("Y file has $y_nrows rows, which does not split evenly over $n_regions regions (detected $n_sectors sectors); the ÷6 FD-category assumption may be wrong"))
 
     expected = 2 * n_regions * n_sectors
-    nrows_t = count_rows(t_bytes)
+    nrows_t = t_row_starts === nothing ? length(find_row_starts(t_bytes)) : length(t_row_starts)
     nrows_t == expected ||
         throw(ParserError("$t_file has $nrows_t rows, expected $expected (2 x $n_regions regions x $n_sectors sectors); the ÷6 FD-category assumption may be wrong"))
     ncols_t = count_first_row_columns(t_bytes, delim_byte)
@@ -525,18 +865,23 @@ function validate_sut_dims(t_bytes::Vector{UInt8}, y_bytes::Vector{UInt8}, n_reg
     return nothing
 end
 
-function _parse_sut(src::GloriaSource)::Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
+function _parse_sut(
+        src::GloriaSource;
+        row_labels::Union{Nothing, Vector{String}} = nothing,
+        col_labels::Union{Nothing, Vector{String}} = nothing,
+    )::Tuple{Diagonal{Float64, Vector{Float64}}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
     kind_label = src.mrio.kind === GLORIA_DIR ? "unzipped directory" : "ZIP archive"
     @info "Parsing GLORIA SUT from $kind_label: $(src.mrio.path)"
     y_bytes = entry_bytes(src, :Y)
-    n_regions, n_sectors = detect_gloria_dims(y_bytes)
+    y_row_starts = find_row_starts(y_bytes)
+    n_regions, n_sectors = detect_gloria_dims(y_bytes; y_row_starts = y_row_starts)
     if n_regions == 0 || n_sectors == 0
         t_empty = isempty(entry_bytes(src, :T))
         va_empty = isempty(entry_bytes(src, :VA))
         y_bytes = nothing
         (t_empty && va_empty) ||
             throw(ParserError("Y entry is empty but T/VA entries in $(src.mrio.path) are not; cannot detect dimensions"))
-        return (zeros(0, 0), zeros(0, 0), zeros(0, 0), zeros(0, 0))
+        return (Diagonal(Float64[]), zeros(0, 0), zeros(0, 0), zeros(0, 0))
     end
 
     va_bytes = entry_bytes(src, :VA)
@@ -548,13 +893,31 @@ function _parse_sut(src::GloriaSource)::Tuple{Matrix{Float64}, Matrix{Float64}, 
     y_name = _entry_suffix(:Y, src.year, src.version)
     va_name = _entry_suffix(:VA, src.year, src.version)
 
-    validate_sut_dims(t_bytes, y_bytes, n_regions, n_sectors, t_name)
+    t_row_starts = find_row_starts(t_bytes, 2 * n_regions * n_sectors)
+    validate_sut_dims(
+        t_bytes, y_bytes, n_regions, n_sectors, t_name;
+        t_row_starts = t_row_starts, y_row_starts = y_row_starts,
+    )
 
-    S, U = parse(TFile(), t_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = t_name)
+    n_ind = n_regions * n_sectors
+    t_row_labels = (row_labels !== nothing && length(row_labels) == n_ind) ? row_labels : nothing
+    t_col_labels = (col_labels !== nothing && length(col_labels) == n_ind) ? col_labels : nothing
+
+    S, U = parse(
+        TFile(), t_bytes;
+        n_regions = n_regions, n_sectors = n_sectors, fname = t_name,
+        row_starts = t_row_starts, row_labels = t_row_labels, col_labels = t_col_labels,
+    )
     t_bytes = nothing
+    t_row_starts = nothing
 
-    Y = parse(YFile(), y_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = y_name)
+    Y = parse(
+        YFile(), y_bytes;
+        n_regions = n_regions, n_sectors = n_sectors, fname = y_name,
+        row_starts = y_row_starts,
+    )
     y_bytes = nothing
+    y_row_starts = nothing
 
     VA = parse(VAFile(), va_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = va_name)
     va_bytes = nothing
@@ -567,88 +930,17 @@ end
 
 Parse raw GLORIA Supply-Use Tables (`S`, `U`, `Y`, `VA`) for `year` and
 `version` from `path` (a year folder, its parent folder, or a direct MRIO
-`.zip` archive).
+`.zip` archive). `S` is returned as `Diagonal(g)` reflecting GLORIA's diagonal
+supply structure; `U`, `Y`, and `VA` are dense `Matrix{Float64}`s.
 
 When both an unzipped folder and a `.zip` archive exist, the unzipped folder
 wins. Reading from `.zip` archives inflates entries serially; the fast routes
 are unzipping once (memory-mapped folder reads) or using the JLD2 cache via
 [`Gloria`](@ref) and [`save_gloria_cache`](@ref).
 """
-function parse_gloria_sut(path::String, year::Integer; version::Integer = 60)::Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
+function parse_gloria_sut(path::String, year::Integer; version::Integer = 60)::Tuple{Diagonal{Float64, Vector{Float64}}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
     src = GloriaSource(path; year = year, version = version, require_satellites = false, require_readme = false)
     return _parse_sut(src)
-end
-
-struct QFile <: AbstractGloriaElement end
-
-function parse(::QFile, raw_data::Vector{UInt8}; delim::Char = ',', n_regions::Integer = N_REGIONS, n_sectors::Integer = N_SECTORS, fname::String = "Q")
-    if n_regions < 0 || n_sectors < 0
-        throw(ArgumentError("n_regions and n_sectors must be non-negative"))
-    end
-    len = length(raw_data)
-    if len == 0
-        return zeros(0, 0)
-    end
-    opts = Parsers.Options(delim = delim)
-
-    delim_byte = UInt8(delim)
-    ncols_expected = n_sectors * n_regions * 2
-    ncols = count_first_row_columns(raw_data, delim_byte)
-    ncols == ncols_expected ||
-        throw(ParserError("$fname: expected $ncols_expected columns (2 x $n_regions regions x $n_sectors sectors), found $ncols"))
-    row_starts = find_row_starts(raw_data, cld(len, 2 * ncols + 2))
-    nrows = length(row_starts)
-    bom = _bom_offset(raw_data)
-
-    n_industries = n_regions * n_sectors
-    Q = zeros(nrows, n_industries)
-
-    ind_mask = industry_mask(n_regions, n_sectors)
-
-    row_err = Ref{Union{Nothing, ParserError}}(nothing)
-    Threads.@threads for i in 1:nrows
-        row_err[] !== nothing && continue
-        try
-            row_end = i < nrows ? row_starts[i + 1] - 1 : len + 1
-            pos = row_starts[i] + (i == 1 ? bom : 0)
-            for j in 1:ncols
-                if pos >= row_end
-                    # A row ending in a delimiter (or a wholly empty first
-                    # field) still holds one final empty field -> 0.0.
-                    if pos == row_end && (j == 1 || raw_data[pos - 1] == delim_byte)
-                        pos += 1
-                        continue
-                    end
-                    throw(ParserError("$fname row $i: expected $ncols fields, found $(j - 1)"))
-                end
-                @inbounds b = raw_data[pos]
-                if b == delim_byte
-                    # Empty field -> 0.0, advance exactly one delimiter.
-                    pos += 1
-                    continue
-                end
-                fend = _field_end(raw_data, pos, row_end, delim_byte)
-
-                if !ind_mask[j]
-                    pos = fend + 1
-                    continue
-                end
-
-                v = _parse_field_value(raw_data, pos, fend, opts)
-                if v != 0.0
-                    @inbounds Q[i, global_to_local_industry(j, n_sectors)] = v
-                end
-                pos = fend + 1
-            end
-            _check_row_trailing(raw_data, pos, row_end, delim_byte, fname, i, ncols)
-        catch e
-            e isa ParserError || rethrow()
-            row_err[] === nothing && (row_err[] = e)
-        end
-    end
-    row_err[] !== nothing && throw(row_err[])
-
-    return Q
 end
 
 function collect_nonmissing_strings(df::DataFrame, col::Symbol)::Vector{String}
@@ -681,10 +973,13 @@ function _inverse_or_zero(v)
     return map(x -> x == 0.0 ? 0.0 : 1.0 / x, v)
 end
 
+_count_negatives(m::Diagonal) = count(<(0), m.diag)
+_count_negatives(m) = count(<(0), m)
+
 function _warn_degenerate_io(g::AbstractVector, q::AbstractVector, mats...)
     g_zero = findall(iszero, g)
     q_zero = findall(iszero, q)
-    n_negative = sum(count(<(0), m) for m in mats; init = 0)
+    n_negative = sum(_count_negatives(m) for m in mats; init = 0)
     isempty(g_zero) && isempty(q_zero) && n_negative == 0 && return nothing
     g_show = g_zero[1:min(end, 10)]
     q_show = q_zero[1:min(end, 10)]
@@ -692,9 +987,15 @@ function _warn_degenerate_io(g::AbstractVector, q::AbstractVector, mats...)
     return nothing
 end
 
+_supply_row_sums(V::Diagonal) = V.diag
+_supply_row_sums(V) = vec(sum(V, dims = 2))
+
+_supply_transform(::Diagonal, g) = Diagonal(map(x -> x == 0.0 ? 0.0 : 1.0, g))
+_supply_transform(V, g) = _inverse_or_zero(g) .* V
+
 function _calculate_io_matrices(V, U, Y, VA, Q_SUT::Matrix{Float64})
-    g = vec(sum(V, dims = 2))
-    T_matrix = _inverse_or_zero(g) .* V
+    g = _supply_row_sums(V)
+    T_matrix = _supply_transform(V, g)
 
     Z_mat = U * T_matrix
     q = vec(sum(U, dims = 2) + sum(Y, dims = 2))
@@ -891,8 +1192,6 @@ function parse_gloria(
     )
     src = GloriaSource(path; year = year, version = version, readme = readme)
 
-    (S, U, Y, VA) = _parse_sut(src)
-
     gloria_meta_path = readme_path(src)
 
     # Regions (blank cells stay positional so labels cannot shift silently)
@@ -912,6 +1211,9 @@ function parse_gloria(
     fd_cats = collect_readme_labels(df_va_fd, :Final_demand_names, "Value added and final demand")
     _require_nonblank_labels(va_cats, "Value added and final demand", "value-added")
     _require_nonblank_labels(fd_cats, "Value added and final demand", "final-demand")
+
+    sut_labels = ["$(r):$(s)" for r in regions for s in sectors]
+    (S, U, Y, VA) = _parse_sut(src; row_labels = sut_labels, col_labels = sut_labels)
 
     n_regions = length(regions)
     n_sectors = length(sectors)
