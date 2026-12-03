@@ -29,6 +29,155 @@ using XLSX
         # Non-ASCII and binary data
         bytes_binary = UInt8[0x00, 0x01, 0x0a, 0xff, 0x0a, 0x12]
         @test (@inferred P.find_row_starts(bytes_binary)) == [1, 4, 6]
+
+        # Chunked threaded path (> 2 MiB buffer) matches serial reference exactly,
+        # including newlines landing on exact chunk boundaries.
+        chunk_bytes = fill(UInt8('a'), 2 * P._ROW_SCAN_MIN_CHUNK + 17)
+        for pos in (1, 100, P._ROW_SCAN_MIN_CHUNK, P._ROW_SCAN_MIN_CHUNK + 1, 2 * P._ROW_SCAN_MIN_CHUNK, length(chunk_bytes))
+            chunk_bytes[pos] = UInt8('\n')
+        end
+        expected_starts = Int[1]
+        for pos in 1:(length(chunk_bytes) - 1)
+            chunk_bytes[pos] == UInt8('\n') && push!(expected_starts, pos + 1)
+        end
+        @test (@inferred P.find_row_starts(chunk_bytes)) == expected_starts
+    end
+
+    @testset "Table layouts" begin
+        # 2 regions x 2 sectors => global indices:
+        #   1,2 = R1 industries (local 1,2); 3,4 = R1 products (local 1,2)
+        #   5,6 = R2 industries (local 3,4); 7,8 = R2 products (local 3,4)
+        @testset "t_layout" begin
+            tl = @inferred P.t_layout(2, 2)
+            @test tl isa P.TableLayout{2}
+            @test tl.nrows == 8
+            @test tl.ncols == 8
+            @test tl.row_dest == Int32[1, 1, 2, 2, 1, 1, 2, 2]
+            @test tl.row_local == Int32[1, 2, 1, 2, 3, 4, 3, 4]
+            @test tl.col_local[1] == Int32[0, 0, 1, 2, 0, 0, 3, 4]
+            @test tl.col_local[2] == Int32[1, 2, 0, 0, 3, 4, 0, 0]
+            @test_throws ArgumentError P.t_layout(-1, 2)
+            @test_throws ArgumentError P.t_layout(2, -1)
+        end
+
+        @testset "y_layout" begin
+            yl = @inferred P.y_layout(2, 2, 12)
+            @test yl isa P.TableLayout{1}
+            @test yl.nrows == 8
+            @test yl.ncols == 12
+            @test yl.row_dest == Int32[0, 0, 1, 1, 0, 0, 1, 1]
+            @test yl.row_local == Int32[0, 0, 1, 2, 0, 0, 3, 4]
+            @test yl.col_local[1] == Int32.(1:12)
+            @test_throws ArgumentError P.y_layout(-1, 2, 12)
+            @test_throws ArgumentError P.y_layout(2, 2, -1)
+        end
+
+        @testset "va_layout" begin
+            vl = @inferred P.va_layout(3, 2, 2)
+            @test vl isa P.TableLayout{1}
+            @test vl.nrows == 3
+            @test vl.ncols == 8
+            @test vl.row_dest == Int32[1, 1, 1]
+            @test vl.row_local == Int32[1, 2, 3]
+            @test vl.col_local[1] == Int32[1, 2, 0, 0, 3, 4, 0, 0]
+            @test_throws ArgumentError P.va_layout(-1, 2, 2)
+            @test_throws ArgumentError P.va_layout(3, -1, 2)
+        end
+
+        @testset "q_layout" begin
+            ql = @inferred P.q_layout(4, 2, 2)
+            @test ql isa P.TableLayout{1}
+            @test ql.nrows == 4
+            @test ql.ncols == 8
+            @test ql.row_dest == Int32[1, 1, 1, 1]
+            @test ql.row_local == Int32[1, 2, 3, 4]
+            @test ql.col_local[1] == Int32[1, 2, 0, 0, 3, 4, 0, 0]
+            @test_throws ArgumentError P.q_layout(-1, 2, 2)
+            @test_throws ArgumentError P.q_layout(4, 2, -1)
+        end
+    end
+
+    @testset "scan_table! direct" begin
+        # 1. Single dense destination with skipped rows, skipped columns, BOM,
+        # empty fields, 0 / 0.0 fast paths, lenient tokens, CRLF, trailing delim
+        layout1 = P.TableLayout(
+            3, 4,
+            [0, 1, 1],
+            [0, 2, 1],
+            [0, 1, 0, 2],
+        )
+        bom = UInt8[0xef, 0xbb, 0xbf]
+        # Row 1 skipped (unparseable/non-zero ignored); Row 2 -> dest row 2; Row 3 -> dest row 1
+        # Trailing delimiter tolerated on both middle and last row
+        raw1 = vcat(bom, Vector{UInt8}("skip,99,skip,88,\r\n0,1.5,0.0,2.5,\r\n9,,bad,0.0,\n"))
+        dest1 = zeros(2, 2)
+        res1 = @inferred P.scan_table!(dest1, raw1, layout1)
+        @test res1 === dest1
+        @test dest1 == [0.0 0.0; 1.5 2.5]
+
+        # EOF without trailing newline and final empty field after delimiter
+        raw_eof = Vector{UInt8}("0,0,0,0\n0,3.5,0,\n0,4.5,0,5.5")
+        dest_eof = zeros(2, 2)
+        P.scan_table!(dest_eof, raw_eof, layout1)
+        @test dest_eof == [4.5 5.5; 3.5 0.0]
+
+        # Custom delimiter
+        raw_semi = Vector{UInt8}("a;b;c;d\n0;7.0;0;8.0\n0;9.0;0;10.0\n")
+        dest_semi = zeros(2, 2)
+        P.scan_table!(dest_semi, raw_semi, layout1; delim = ';')
+        @test dest_semi == [9.0 10.0; 7.0 8.0]
+
+        # Skipped rows still validate short and extra fields
+        @test_throws P.ParserError P.scan_table!(zeros(2, 2), Vector{UInt8}("1,2\n0,1,0,2\n0,3,0,4\n"), layout1)
+        @test_throws P.ParserError P.scan_table!(zeros(2, 2), Vector{UInt8}("1,2,3,4,5\n0,1,0,2\n0,3,0,4\n"), layout1)
+        @test_throws P.ParserError P.scan_table!(zeros(2, 2), Vector{UInt8}("0,1,0,2\n"), layout1)
+
+        # 2. Multi-destination tuple: Diagonal + dense Matrix
+        layout2 = P.TableLayout(
+            4, 4,
+            [1, 1, 2, 2],
+            [1, 2, 1, 2],
+            ([0, 0, 1, 2], [1, 2, 0, 0]);
+            row_labels = ["IND_A", "IND_B"],
+            col_labels = ["PROD_A", "PROD_B"],
+        )
+        raw2 = Vector{UInt8}(
+            "99,99,10.0,0.0\n" *
+                "99,99,-0.0,20.0\n" *
+                "1.0,2.0,99,99\n" *
+                "3.0,4.0,99,99\n"
+        )
+        D2 = Diagonal(zeros(2))
+        M2 = zeros(2, 2)
+        out2 = @inferred P.scan_table!((D2, M2), raw2, layout2)
+        @test out2 === (D2, M2)
+        @test D2 == Diagonal([10.0, 20.0])
+        @test M2 == [1.0 2.0; 3.0 4.0]
+
+        # Off-diagonal write into Diagonal destination raises ParserError naming labels and value
+        raw2_bad = Vector{UInt8}(
+            "0,0,10.0,0.25\n" *
+                "0,0,0.0,20.0\n" *
+                "1.0,2.0,0,0\n" *
+                "3.0,4.0,0,0\n"
+        )
+        err_off = try
+            P.scan_table!((Diagonal(zeros(2)), zeros(2, 2)), raw2_bad, layout2; fname = "T_tiny")
+            nothing
+        catch e
+            e
+        end
+        @test err_off isa P.ParserError
+        @test occursin("T_tiny", err_off.msg)
+        @test occursin("IND_A", err_off.msg)
+        @test occursin("PROD_B", err_off.msg)
+        @test occursin("0.25", err_off.msg)
+
+        # Layout validation errors
+        @test_throws ArgumentError P.TableLayout(2, 2, [1], [1, 2], [1, 2])
+        @test_throws ArgumentError P.TableLayout(2, 2, [1, 1], [1], [1, 2])
+        @test_throws ArgumentError P.TableLayout(2, 2, [1, 1], [1, 2], [1])
+        @test_throws ArgumentError P.scan_table!((zeros(2, 2),), raw2, layout2)
     end
 
     @testset "parse TFile" begin
@@ -37,11 +186,12 @@ using XLSX
         bytes = UInt8.(collect(csv_str))
 
         S, U = @inferred P.parse(P.TFile(), bytes; n_regions = 1, n_sectors = 1)
-        @test S isa Matrix{Float64}
+        @test S isa Diagonal{Float64, Vector{Float64}}
         @test U isa Matrix{Float64}
         @test size(S) == (1, 1)
         @test size(U) == (1, 1)
         @test S[1, 1] == 2.0
+        @test S.diag == [2.0]
         @test U[1, 1] == 3.0
 
         # Delimiter variants (carriage returns, semicolons)
@@ -54,8 +204,58 @@ using XLSX
         # 2. Empty inputs
         empty_bytes = UInt8[]
         S_empty, U_empty = @inferred P.parse(P.TFile(), empty_bytes; n_regions = 0, n_sectors = 0)
+        @test S_empty isa Diagonal{Float64, Vector{Float64}}
         @test size(S_empty) == (0, 0)
         @test size(U_empty) == (0, 0)
+
+        # 3. Diagonal supply enforcement: off-diagonal supply entry raises ParserError
+        # with row/column labels and exact value (no tolerance; -0.0 is allowed)
+        t_diag_ok = Vector{UInt8}(
+            "9,9,10.0,-0.0\n" *
+                "9,9,0.0,20.0\n" *
+                "1.0,2.0,9,9\n" *
+                "3.0,4.0,9,9\n"
+        )
+        S_ok, U_ok = @inferred P.parse(P.TFile(), t_diag_ok; n_regions = 1, n_sectors = 2)
+        @test S_ok == Diagonal([10.0, 20.0])
+        @test U_ok == [1.0 2.0; 3.0 4.0]
+
+        t_offdiag = Vector{UInt8}(
+            "0,0,10.0,0.0\n" *
+                "0,0,-1e-12,20.0\n" *
+                "1.0,2.0,0,0\n" *
+                "3.0,4.0,0,0\n"
+        )
+        # Fallback region/sector labels when no explicit labels are passed
+        err_default = try
+            P.parse(P.TFile(), t_offdiag; n_regions = 1, n_sectors = 2, fname = "T_test")
+            nothing
+        catch e
+            e
+        end
+        @test err_default isa P.ParserError
+        @test occursin("T_test", err_default.msg)
+        @test occursin("region 1, sector 2", err_default.msg)
+        @test occursin("region 1, sector 1", err_default.msg)
+        @test occursin("-1.0e-12", err_default.msg)
+
+        # Explicit row/column labels
+        err_labeled = try
+            P.parse(
+                P.TFile(), t_offdiag;
+                n_regions = 1, n_sectors = 2, fname = "T_labeled",
+                row_labels = ["USA:Agri", "USA:Steel"],
+                col_labels = ["USA:Wheat", "USA:Cars"],
+            )
+            nothing
+        catch e
+            e
+        end
+        @test err_labeled isa P.ParserError
+        @test occursin("T_labeled", err_labeled.msg)
+        @test occursin("USA:Steel", err_labeled.msg)
+        @test occursin("USA:Wheat", err_labeled.msg)
+        @test occursin("-1.0e-12", err_labeled.msg)
 
         # 3. Invalid/malformed inputs: unparseable tokens default to 0.0 and
         # consume the whole field (no mid-field re-scan phantoms)
@@ -166,6 +366,26 @@ using XLSX
         @test_throws ArgumentError P.parse(P.YFile(), bytes; n_regions = 1, n_sectors = -1)
     end
 
+    @testset "parse QFile" begin
+        csv_str = "1.5,9.0,2.5,9.0\n3.5,9.0,4.5,9.0\n"
+        bytes = Vector{UInt8}(csv_str)
+        Q = @inferred P.parse(P.QFile(), bytes; n_regions = 2, n_sectors = 1)
+        @test Q isa Matrix{Float64}
+        @test Q == [1.5 2.5; 3.5 4.5]
+
+        # Empty input, BOM, empty fields, trailing delimiters, lenient tokens
+        @test size(@inferred P.parse(P.QFile(), UInt8[]; n_regions = 0, n_sectors = 0)) == (0, 0)
+        bom = UInt8[0xef, 0xbb, 0xbf]
+        @test P.parse(P.QFile(), vcat(bom, Vector{UInt8}("1.5,\nbad,0\n")); n_regions = 1, n_sectors = 1) == [1.5; 0.0;;]
+        @test P.parse(P.QFile(), vcat(bom, Vector{UInt8}("1.5,0\nbad,0,\n")); n_regions = 1, n_sectors = 1) == [1.5; 0.0;;]
+
+        # Short/long rows and negative dimensions
+        @test_throws P.ParserError P.parse(P.QFile(), Vector{UInt8}("1.5,0.0\n2.5\n"); n_regions = 1, n_sectors = 1)
+        @test_throws P.ParserError P.parse(P.QFile(), Vector{UInt8}("1.5,0.0\n2.5,0.0,3.5\n"); n_regions = 1, n_sectors = 1)
+        @test_throws ArgumentError P.parse(P.QFile(), bytes; n_regions = -1, n_sectors = 1)
+        @test_throws ArgumentError P.parse(P.QFile(), bytes; n_regions = 1, n_sectors = -1)
+    end
+
     @testset "BOM handling" begin
         bom = UInt8[0xef, 0xbb, 0xbf]
         plain_va = UInt8.(collect("6.0,0.0\n7.0,0.0\n"))
@@ -218,13 +438,16 @@ using XLSX
 
     @testset "Type Stability" begin
         bytes_t = UInt8.(collect("1.0,2.0\n3.0,4.0\n"))
-        @test (@inferred P.parse(P.TFile(), bytes_t; n_regions = 1, n_sectors = 1)) isa Tuple{Matrix{Float64}, Matrix{Float64}}
+        @test (@inferred P.parse(P.TFile(), bytes_t; n_regions = 1, n_sectors = 1)) isa Tuple{Diagonal{Float64, Vector{Float64}}, Matrix{Float64}}
 
         bytes_va = UInt8.(collect("1.0,0.0\n2.0,0.0\n"))
         @test (@inferred P.parse(P.VAFile(), bytes_va; n_regions = 1, n_sectors = 1)) isa Matrix{Float64}
 
         bytes_y = UInt8.(collect("0.0,0.0\n5.0,5.0\n"))
         @test (@inferred P.parse(P.YFile(), bytes_y; n_regions = 1, n_sectors = 1)) isa Matrix{Float64}
+
+        bytes_q = UInt8.(collect("1.0,0.0\n2.0,0.0\n"))
+        @test (@inferred P.parse(P.QFile(), bytes_q; n_regions = 1, n_sectors = 1)) isa Matrix{Float64}
     end
 
     @testset "GloriaSource" begin
@@ -574,9 +797,10 @@ using XLSX
 
             sut = P.parse_gloria_sut(tmpdir, year; version = version)
             @test P.parse_gloria_sut(zip_path, year; version = version) == sut
-            @test sut isa Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
+            @test sut isa Tuple{Diagonal{Float64, Vector{Float64}}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
             V, U, Y, VA = sut
-            @test V == [2.0;;]
+            @test V isa Diagonal{Float64, Vector{Float64}}
+            @test V == Diagonal([2.0])
             @test U == [3.0;;]
             @test Y == [5.0 5.0 5.0 5.0 5.0 5.0]
             @test VA == [6.0; 7.0;;]
@@ -587,14 +811,14 @@ using XLSX
             write(joinpath(unzipped_dir, t_file), "9.0,9.0\n9.0,9.0\n")
             write(joinpath(unzipped_dir, y_file), "0.0,0.0,0.0,0.0,0.0,0.0\n9.0,9.0,9.0,9.0,9.0,9.0\n")
             write(joinpath(unzipped_dir, va_file), "9.0,0.0\n9.0,0.0\n")
-            @test P.parse_gloria_sut(tmpdir, year; version = version)[1] == [9.0;;]
-            @test P.parse_gloria_sut(zip_path, year; version = version)[1] == [2.0;;]
+            @test P.parse_gloria_sut(tmpdir, year; version = version)[1] == Diagonal([9.0])
+            @test P.parse_gloria_sut(zip_path, year; version = version)[1] == Diagonal([2.0])
 
             # Type stability via a helper
             function run_parse()
                 return P.parse_gloria_sut(tmpdir, year; version = version)
             end
-            @test (@inferred run_parse()) isa Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
+            @test (@inferred run_parse()) isa Tuple{Diagonal{Float64, Vector{Float64}}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
 
             # 2. Empty inputs
             zip_path_empty = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year + 1).zip")
@@ -608,7 +832,7 @@ using XLSX
             end
 
             sut_empty = P.parse_gloria_sut(tmpdir, year + 1; version = version)
-            @test sut_empty isa Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
+            @test sut_empty isa Tuple{Diagonal{Float64, Vector{Float64}}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
             V_e, U_e, Y_e, VA_e = sut_empty
             @test size(V_e) == (0, 0)
             @test size(U_e) == (0, 0)
@@ -802,9 +1026,15 @@ end
     ncols = nrows
     Random.seed!(1234)
 
+    tl_diff = P.t_layout(n_reg, n_sec)
     dense_mat = zeros(nrows, ncols)
     for i in 1:nrows, j in 1:ncols
-        if rand() < 0.2
+        if tl_diff.row_dest[i] == 1 && tl_diff.col_local[1][j] > 0
+            # Supply block is diagonal in GLORIA
+            if tl_diff.row_local[i] == tl_diff.col_local[1][j]
+                dense_mat[i, j] = round(rand() * 100, digits = 2)
+            end
+        elseif rand() < 0.2
             dense_mat[i, j] = round(rand() * 100, digits = 2)
         end
     end
@@ -945,20 +1175,84 @@ end
         build_mini_gloria(tmpdir, year, version, Union{String, Missing}["", "R2"])
         @test_throws P.ParserError Juliora.Gloria(tmpdir, version, year)
     end
+
+    # Off-diagonal supply entry during full Gloria load names the readme region:sector labels
+    mktempdir() do tmpdir
+        year = 2020
+        version = 60
+        t_file = "20240417_120secMother_AllCountries_002_T-Results_$(year)_0$(version)_Markup001(full).csv"
+        y_file = "20240417_120secMother_AllCountries_002_Y-Results_$(year)_0$(version)_Markup001(full).csv"
+        va_file = "20240417_120secMother_AllCountries_002_V-Results_$(year)_0$(version)_Markup001(full).csv"
+        sut_dir = joinpath(tmpdir, "GLORIA_MRIOs_$(version)_$(year)")
+        mkpath(sut_dir)
+        # 1 region, 2 sectors: industry 1 supplies product 2 with 4.25 (off-diagonal)
+        write(joinpath(sut_dir, t_file), "0,0,10.0,4.25\n0,0,0,20.0\n1,2,0,0\n3,4,0,0\n")
+        write(joinpath(sut_dir, y_file), "0,0,0,0,0,0\n0,0,0,0,0,0\n1,1,1,1,1,1\n1,1,1,1,1,1\n")
+        write(joinpath(sut_dir, va_file), "1,1,0,0\n")
+
+        sat_dir = joinpath(tmpdir, "GLORIA_Satellite_060_$(year)")
+        mkpath(sat_dir)
+        q_file = "20250101_120secMother_AllCountries_002_TQ-Results_$(year)_0$(version)_Markup001(full).csv"
+        write(joinpath(sat_dir, q_file), "0.1,0.2,0,0\n")
+
+        readme = joinpath(tmpdir, "GLORIA_ReadMe_0$(version).xlsx")
+        XLSX.writetable(
+            readme, [
+                "Regions" => DataFrame(Region_acronyms = ["AAA"], Region_names = ["Region A"]),
+                "Sectors" => DataFrame(Sector_names = ["Agri", "Energy"]),
+                "Value added and final demand" => DataFrame(
+                    Value_added_names = Union{String, Missing}["VA1", missing, missing, missing, missing, missing],
+                    Final_demand_names = ["FD1", "FD2", "FD3", "FD4", "FD5", "FD6"],
+                ),
+                "Satellites" => DataFrame(Sat_indicator = ["CO2"], Sat_head_indicator = ["Air"], Sat_unit = ["kg"]),
+            ]; overwrite = true
+        )
+
+        err = try
+            Juliora.Gloria(tmpdir, version, year)
+            nothing
+        catch e
+            e
+        end
+        @test err isa P.ParserError
+        @test occursin("AAA:Agri", err.msg)
+        @test occursin("AAA:Energy", err.msg)
+        @test occursin("4.25", err.msg)
+    end
 end
 
 @testset "Stress & Memory Constraint Testing" begin
-    # 1. Stress test with large dimensions
+    # 1. Stress test with large dimensions (diagonal supply, dense use)
     n_reg = 10
     n_sec = 50
     nrows = 2 * n_reg * n_sec # 1000
-    line = join(fill("1.5", nrows), ",") * "\n"
-    csv_data = Vector{UInt8}(repeat(line, nrows))
+    tl_stress = P.t_layout(n_reg, n_sec)
+    stress_io = IOBuffer()
+    prod_line = join(fill("1.5", nrows), ",") * "\n"
+    for i in 1:nrows
+        if tl_stress.row_dest[i] == 2
+            write(stress_io, prod_line)
+        else
+            local_i = tl_stress.row_local[i]
+            for j in 1:nrows
+                j > 1 && write(stress_io, ',')
+                col_p = tl_stress.col_local[1][j]
+                if col_p == 0 || col_p == local_i
+                    write(stress_io, "1.5")
+                else
+                    write(stress_io, '0')
+                end
+            end
+            write(stress_io, '\n')
+        end
+    end
+    csv_data = take!(stress_io)
 
     S, U = P.parse(P.TFile(), csv_data; n_regions = n_reg, n_sectors = n_sec)
+    @test S isa Diagonal{Float64, Vector{Float64}}
     @test size(S) == (500, 500)
     @test size(U) == (500, 500)
-    @test all(S .== 1.5)
+    @test S == Diagonal(fill(1.5, 500))
     @test all(U .== 1.5)
 
     # 2. Verify no stack overflow with massive token stream in a single line
