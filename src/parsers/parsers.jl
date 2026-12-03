@@ -35,7 +35,7 @@ using XLSX
 using JLD2
 import ..Juliora: MRIO, MatrixEntry, SeriesEntry, EnvironmentalExtension, LeontiefFactorization, _compute_coefficients!
 
-export ParserError, ParserWarning, parse_gloria, parse_gloria_sut, save_gloria_cache, load_gloria_cache, is_gloria_cache_path, is_gloria_zip_path, _construct_IO
+export ParserError, ParserWarning, GloriaSource, entry_bytes, readme_path, parse_gloria_sut, save_gloria_cache, load_gloria_cache, is_gloria_cache_path, is_gloria_zip_path, _construct_IO
 
 # Custom Exceptions
 struct ParserError <: Exception
@@ -55,6 +55,8 @@ const GLORIA_CACHE_VERSION = 1 # Bump when the serialized layout or required fie
 
 is_gloria_cache_path(path::String) = endswith(lowercase(path), ".jld2") || endswith(lowercase(path), ".jdl2")
 is_gloria_zip_path(path::String) = endswith(lowercase(path), ".zip")
+
+include("gloria_source.jl")
 
 function _check_cache_path(path::String)
     return is_gloria_cache_path(path) ||
@@ -120,7 +122,7 @@ function load_gloria_cache(path::String)::MRIO
             throw(
                 ErrorException(
                     "GLORIA cache at $path appears stale or incompatible (written by another Juliora version); " *
-                        "re-parse with parse_gloria and overwrite the cache: $(sprint(showerror, err))"
+                        "re-parse with Gloria and overwrite the cache: $(sprint(showerror, err))"
                 )
             )
         end
@@ -143,13 +145,6 @@ abstract type AbstractGloriaElement end
 struct TFile <: AbstractGloriaElement end
 struct YFile <: AbstractGloriaElement end
 struct VAFile <: AbstractGloriaElement end
-
-abstract type AbstractPrice end
-struct BasePrice <: AbstractPrice end
-struct PPrice <: AbstractPrice end
-
-get_extension(::BasePrice) = "Markup001(full)"
-get_extension(::PPrice) = "Markup005(full)"
 
 """
     find_row_starts(raw_bytes::Vector{UInt8})
@@ -253,12 +248,6 @@ end
 
 function industry_mask(n_regions::Integer, n_sectors::Integer)::Vector{Bool}
     return repeat([fill(true, n_sectors); fill(false, n_sectors)], n_regions)
-end
-
-function mmap_file(path::String)
-    return open(path, "r") do io
-        Mmap.mmap(io)
-    end
 end
 
 function global_to_local_industry(global_idx::Int, n_sectors::Int)
@@ -536,201 +525,58 @@ function validate_sut_dims(t_bytes::Vector{UInt8}, y_bytes::Vector{UInt8}, n_reg
     return nothing
 end
 
-const base_gloria_name = "20260121_120secMother_AllCountries_002_"
-
-gloria_mrios_name(version::Integer, year::Integer) = "GLORIA_MRIOs_$(version)_$(year)"
-gloria_mrios_zip_name(version::Integer, year::Integer) = "$(gloria_mrios_name(version, year)).zip"
-gloria_result_file(prefix::String, year::Integer, version::Integer, extension::String) = "$(base_gloria_name)$(prefix)-Results_$(year)_0$(version)_$(extension).csv"
-gloria_satellite_suffix(prefix::String, year::Integer, version::Integer, price::AbstractPrice = BasePrice()) = "_120secMother_AllCountries_002_$(prefix)Q-Results_$(year)_0$(version)_$(get_extension(price)).csv"
-
-function resolve_gloria_base_path(path::String, year::Integer, version::Integer, t_file::String)::String
-    base_path = path
-    if !isdir(joinpath(base_path, gloria_mrios_name(version, year))) &&
-            !isfile(joinpath(base_path, gloria_mrios_zip_name(version, year))) &&
-            !isfile(joinpath(base_path, t_file)) &&
-            isdir(joinpath(path, string(year)))
-        base_path = joinpath(path, string(year))
-    end
-    return base_path
-end
-
-function _parse_sut_dir_sequence(resolved_dir::String, t_file::String, y_file::String, va_file::String)::Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
-    for f in (t_file, y_file, va_file)
-        isfile(joinpath(resolved_dir, f)) ||
-            throw(ParserError("Required GLORIA file $f not found in directory $resolved_dir"))
-    end
-    @info "Parsing GLORIA SUT from unzipped directory: $resolved_dir"
-    y_bytes = mmap_file(joinpath(resolved_dir, y_file))
+function _parse_sut(src::GloriaSource)::Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
+    kind_label = src.mrio.kind === GLORIA_DIR ? "unzipped directory" : "ZIP archive"
+    @info "Parsing GLORIA SUT from $kind_label: $(src.mrio.path)"
+    y_bytes = entry_bytes(src, :Y)
     n_regions, n_sectors = detect_gloria_dims(y_bytes)
     if n_regions == 0 || n_sectors == 0
-        t_empty = filesize(joinpath(resolved_dir, t_file)) == 0
-        va_empty = filesize(joinpath(resolved_dir, va_file)) == 0
+        t_empty = isempty(entry_bytes(src, :T))
+        va_empty = isempty(entry_bytes(src, :VA))
         y_bytes = nothing
         (t_empty && va_empty) ||
-            throw(ParserError("Y file $y_file is empty but T/VA files in $resolved_dir are not; cannot detect dimensions"))
+            throw(ParserError("Y entry is empty but T/VA entries in $(src.mrio.path) are not; cannot detect dimensions"))
         return (zeros(0, 0), zeros(0, 0), zeros(0, 0), zeros(0, 0))
     end
-    filesize(joinpath(resolved_dir, t_file)) == 0 &&
-        throw(ParserError("Required GLORIA file $t_file in $resolved_dir is empty"))
-    filesize(joinpath(resolved_dir, va_file)) == 0 &&
-        throw(ParserError("Required GLORIA file $va_file in $resolved_dir is empty"))
-    t_bytes = mmap_file(joinpath(resolved_dir, t_file))
-    va_bytes = mmap_file(joinpath(resolved_dir, va_file))
-    validate_sut_dims(t_bytes, y_bytes, n_regions, n_sectors, t_file)
-    S, U = parse(TFile(), t_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = t_file)
+
+    va_bytes = entry_bytes(src, :VA)
+    isempty(va_bytes) && throw(ParserError("Required GLORIA VA entry in $(src.mrio.path) is empty"))
+    t_bytes = entry_bytes(src, :T)
+    isempty(t_bytes) && throw(ParserError("Required GLORIA T entry in $(src.mrio.path) is empty"))
+
+    t_name = _entry_suffix(:T, src.year, src.version)
+    y_name = _entry_suffix(:Y, src.year, src.version)
+    va_name = _entry_suffix(:VA, src.year, src.version)
+
+    validate_sut_dims(t_bytes, y_bytes, n_regions, n_sectors, t_name)
+
+    S, U = parse(TFile(), t_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = t_name)
     t_bytes = nothing
-    Y = parse(YFile(), y_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = y_file)
+
+    Y = parse(YFile(), y_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = y_name)
     y_bytes = nothing
-    VA = parse(VAFile(), va_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = va_file)
+
+    VA = parse(VAFile(), va_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = va_name)
     va_bytes = nothing
+
     return (S, U, Y, VA)
 end
 
-function _parse_sut_zip_sequence(gloria_path::String, t_file::String, y_file::String, va_file::String)::Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
-    @info "Parsing GLORIA SUT from ZIP archive: $gloria_path"
-    return open(gloria_path, "r") do io
-        mmap_data = Mmap.mmap(io)
-        gloria_zip = za.ZipReader(mmap_data)
+"""
+    parse_gloria_sut(path::String, year::Integer; version::Integer = 60)
 
-        y_bytes = read_entry_in_zip(gloria_zip, y_file, gloria_path)
-        n_regions, n_sectors = detect_gloria_dims(y_bytes)
-        if n_regions == 0 || n_sectors == 0
-            t_empty = length(read_entry_in_zip(gloria_zip, t_file, gloria_path)) == 0
-            va_empty = length(read_entry_in_zip(gloria_zip, va_file, gloria_path)) == 0
-            y_bytes = nothing
-            (t_empty && va_empty) ||
-                throw(ParserError("Y file $y_file is empty but T/VA entries in $gloria_path are not; cannot detect dimensions"))
-            return (zeros(0, 0), zeros(0, 0), zeros(0, 0), zeros(0, 0))
-        end
+Parse raw GLORIA Supply-Use Tables (`S`, `U`, `Y`, `VA`) for `year` and
+`version` from `path` (a year folder, its parent folder, or a direct MRIO
+`.zip` archive).
 
-        @info "Parsing T from ZIP"
-        t_bytes = read_entry_in_zip(gloria_zip, t_file, gloria_path)
-        isempty(t_bytes) && throw(ParserError("Required GLORIA entry $t_file in $gloria_path is empty"))
-        @info "Parsing VA from ZIP"
-        va_bytes = read_entry_in_zip(gloria_zip, va_file, gloria_path)
-        isempty(va_bytes) && throw(ParserError("Required GLORIA entry $va_file in $gloria_path is empty"))
-
-        validate_sut_dims(t_bytes, y_bytes, n_regions, n_sectors, t_file)
-
-        S, U = parse(TFile(), t_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = t_file)
-        t_bytes = nothing
-
-        @info "Parsing Y from ZIP"
-        Y = parse(YFile(), y_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = y_file)
-        y_bytes = nothing
-
-        @info "Parsing VA from ZIP"
-        VA = parse(VAFile(), va_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = va_file)
-        va_bytes = nothing
-        mmap_data = nothing
-        gloria_zip = nothing
-
-        return (S, U, Y, VA)
-    end
-end
-
-function parse_gloria_sut(path::String; year::Integer = 2019, version::Integer = 60, price::AbstractPrice = BasePrice())::Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
-    extension = get_extension(price)
-
-    t_file = gloria_result_file("T", year, version, extension)
-    y_file = gloria_result_file("Y", year, version, extension)
-    va_file = gloria_result_file("V", year, version, extension)
-
-    # A direct ZIP is authoritative; otherwise retain the historical directory search.
-    direct_zip = isfile(path) && is_gloria_zip_path(path)
-    if isfile(path) && !direct_zip
-        throw(ParserError("Unsupported GLORIA source file (expected .zip): $path"))
-    end
-    base_path = direct_zip ? dirname(path) : resolve_gloria_base_path(path, year, version, t_file)
-
-    unzipped_dir = joinpath(base_path, gloria_mrios_name(version, year))
-    gloria_path = direct_zip ? path : joinpath(base_path, gloria_mrios_zip_name(version, year))
-
-    is_unzipped = false
-    resolved_dir = ""
-    if !direct_zip && isdir(unzipped_dir) && isfile(joinpath(unzipped_dir, t_file))
-        is_unzipped = true
-        resolved_dir = unzipped_dir
-    elseif !direct_zip && isdir(base_path) && isfile(joinpath(base_path, t_file))
-        is_unzipped = true
-        resolved_dir = base_path
-    elseif !direct_zip && !isfile(gloria_path)
-        if isdir(base_path)
-            subdirs = [joinpath(base_path, gloria_mrios_name(version, year)), base_path]
-            found = false
-            for sd in subdirs
-                if isdir(sd) && isfile(joinpath(sd, t_file))
-                    is_unzipped = true
-                    resolved_dir = sd
-                    found = true
-                    break
-                end
-            end
-            if !found
-                # Let's check subfolders
-                files = readdir(base_path)
-                matching_dirs = filter(d -> isdir(joinpath(base_path, d)) && occursin("GLORIA", d) && occursin(string(year), d), files)
-                if !isempty(matching_dirs)
-                    for md in matching_dirs
-                        sd = joinpath(base_path, md)
-                        if isfile(joinpath(sd, t_file))
-                            is_unzipped = true
-                            resolved_dir = sd
-                            found = true
-                            break
-                        end
-                    end
-                end
-                if !found
-                    throw(ParserError("Could not find GLORIA SUT files or ZIP archive in $path"))
-                end
-            end
-        else
-            throw(ParserError("Path is not a directory: $path"))
-        end
-    end
-
-    if is_unzipped
-        return _parse_sut_dir_sequence(resolved_dir, t_file, y_file, va_file)
-    else
-        return _parse_sut_zip_sequence(gloria_path, t_file, y_file, va_file)
-    end
-end
-
-function parse_gloria_sut(path::String, year::Integer; version::Integer = 60, price::AbstractPrice = BasePrice())
-    return parse_gloria_sut(path; year = year, version = version, price = price)
-end
-
-function parse_gloria_sut(path::String, year::Integer, is_unzipped::Bool; version::Integer = 60, price::AbstractPrice = BasePrice())
-    extension = get_extension(price)
-    t_file = gloria_result_file("T", year, version, extension)
-    y_file = gloria_result_file("Y", year, version, extension)
-    va_file = gloria_result_file("V", year, version, extension)
-    if is_unzipped
-        isfile(path) &&
-            throw(ParserError("parse_gloria_sut: is_unzipped=true but path is a file, not a directory: $path"))
-        isdir(path) ||
-            throw(ParserError("parse_gloria_sut: is_unzipped=true but path is not a directory: $path"))
-        if isfile(joinpath(path, t_file))
-            resolved_dir = path
-        elseif isfile(joinpath(path, gloria_mrios_name(version, year), t_file))
-            resolved_dir = joinpath(path, gloria_mrios_name(version, year))
-        else
-            throw(ParserError("parse_gloria_sut: is_unzipped=true but required file $t_file not found under $path"))
-        end
-        return _parse_sut_dir_sequence(resolved_dir, t_file, y_file, va_file)
-    else
-        if isfile(path) && is_gloria_zip_path(path)
-            zip_path = path
-        elseif isdir(path)
-            zip_path = joinpath(path, gloria_mrios_zip_name(version, year))
-            isfile(zip_path) ||
-                throw(ParserError("parse_gloria_sut: is_unzipped=false but ZIP archive $zip_path not found"))
-        else
-            throw(ParserError("parse_gloria_sut: is_unzipped=false but path is neither a ZIP file nor a directory: $path"))
-        end
-        return _parse_sut_zip_sequence(zip_path, t_file, y_file, va_file)
-    end
+When both an unzipped folder and a `.zip` archive exist, the unzipped folder
+wins. Reading from `.zip` archives inflates entries serially; the fast routes
+are unzipping once (memory-mapped folder reads) or using the JLD2 cache via
+[`Gloria`](@ref) and [`save_gloria_cache`](@ref).
+"""
+function parse_gloria_sut(path::String, year::Integer; version::Integer = 60)::Tuple{Matrix{Float64}, Matrix{Float64}, Matrix{Float64}, Matrix{Float64}}
+    src = GloriaSource(path; year = year, version = version, require_satellites = false, require_readme = false)
+    return _parse_sut(src)
 end
 
 struct QFile <: AbstractGloriaElement end
@@ -805,44 +651,6 @@ function parse(::QFile, raw_data::Vector{UInt8}; delim::Char = ',', n_regions::I
     return Q
 end
 
-function find_file_in_dir(dir::String, suffix::String)
-    files = readdir(dir)
-    lsuffix = lowercase(suffix)
-    for f in files
-        if endswith(lowercase(f), lsuffix)
-            return joinpath(dir, f)
-        end
-    end
-    throw(ParserError("Could not find file ending with $suffix in directory $dir"))
-end
-
-function find_entry_in_zip(zip_reader::za.ZipReader, suffix::String, archive_path::String = "")
-    names = za.zip_names(zip_reader)
-    lsuffix = lowercase(suffix)
-    idx = findfirst(n -> endswith(lowercase(n), lsuffix), names)
-    if idx === nothing
-        where = isempty(archive_path) ? "in ZIP" : "in ZIP archive $archive_path"
-        throw(ParserError("Could not find entry ending with $suffix $where"))
-    end
-    return names[idx]
-end
-
-function read_entry_in_zip(zip_reader::za.ZipReader, suffix::String, archive_path::String = "")
-    return za.zip_readentry(zip_reader, find_entry_in_zip(zip_reader, suffix, archive_path))
-end
-
-function find_readme_path(base_path::String, version::Integer, original_path::String)::String
-    readme_name = "GLORIA_ReadMe_0$(version).xlsx"
-    gloria_meta_path = joinpath(base_path, readme_name)
-    isfile(gloria_meta_path) && return gloria_meta_path
-
-    files = readdir(base_path)
-    matching = filter(f -> occursin("readme", lowercase(f)) && endswith(lowercase(f), ".xlsx"), files)
-    !isempty(matching) && return joinpath(base_path, matching[1])
-
-    throw(ParserError("Could not find GLORIA readme xlsx file in $original_path"))
-end
-
 function collect_nonmissing_strings(df::DataFrame, col::Symbol)::Vector{String}
     return string.(coalesce.(df[!, col], ""))
 end
@@ -868,56 +676,6 @@ function _require_nonblank_labels(labels::Vector{String}, sheet::String, what::S
     return nothing
 end
 
-
-abstract type Unzipped end
-abstract type Zipped end
-
-function _is_satellite_match(f, year)
-    lf = lowercase(f)
-    return occursin("gloria", lf) &&
-        (occursin("satellite", lf) || occursin("sattelite", lf)) &&
-        occursin(string(year), lf)
-
-end
-
-function _has_version_token(lf::String, token::String)::Bool
-    return occursin(Regex(string("(?<![0-9])", token, "(?![0-9])")), lf)
-end
-
-function _is_version_match(f, version::Integer)
-    lf = lowercase(f)
-    version_str = string(version)
-    padded_version = lpad(version_str, 3, '0')
-    return _has_version_token(lf, version_str) ||
-        (padded_version != version_str && _has_version_token(lf, padded_version))
-end
-
-function find_satellite_path(base_path::String, version::Integer, year::Integer)
-    files = readdir(base_path; join = false)
-
-    candidates = Tuple{String, DataType, String}[]
-
-    for f in files
-        full_f = joinpath(base_path, f)
-        lf = lowercase(f)
-
-        if isdir(full_f) && _is_satellite_match(f, year)
-            push!(candidates, (full_f, Unzipped, lf))
-        elseif isfile(full_f) && endswith(lf, ".zip") && _is_satellite_match(f, year)
-            push!(candidates, (full_f, Zipped, lf))
-        end
-    end
-
-    for (path, kind, lf) in candidates
-        _is_version_match(lf, version) && return (path, kind)
-    end
-
-    if isempty(candidates)
-        throw(ParserError("Could not find GLORIA satellite directory or ZIP archive in $base_path"))
-    end
-    found = join([c[1] for c in candidates], ", ")
-    throw(ParserError("Could not find GLORIA satellite directory or ZIP archive for version $version in $base_path; candidates found (version token mismatch): $found"))
-end
 
 function _inverse_or_zero(v)
     return map(x -> x == 0.0 ? 0.0 : 1.0 / x, v)
@@ -1067,27 +825,21 @@ function _build_mrio_entries(matrices, t_row_indices::DataFrame, fd_col_indices:
     return (A = A_entry, T = T_entry, VA = VA_entry, FD = FD_entry, L = L_entry, X = X_entry, env = env_entry)
 end
 
-function _construct_IO(
-        V, U, Y, VA,
-        regions::Vector,
-        sectors::Vector,
-        va_cats::Vector,
-        fd_cats::Vector,
-        Q_SUT::Matrix{Float64},
-        sat_df::DataFrame
-    )
-
-    n_regions = length(regions)
-    n_sectors = length(sectors)
-    n_fd = length(fd_cats)
-    n_va = length(va_cats)
-
-    matrices = _calculate_io_matrices(V, U, Y, VA, Q_SUT)
+function _filter_empty_countries(matrices, n_regions::Int, n_sectors::Int, n_fd::Int, n_va::Int)
     empty_country_indices = _find_empty_country_indices(matrices.Z, n_regions, n_sectors)
     masks = _build_keep_masks(empty_country_indices, n_regions, n_sectors, n_fd, n_va)
     matrices_clean = _apply_empty_country_filter(matrices, masks)
+    return (matrices_clean, masks.country)
+end
 
-    regions_clean = regions[masks.country]
+function _build_mrio_from_clean(
+        matrices_clean,
+        regions_clean,
+        sectors::Vector,
+        va_cats::Vector,
+        fd_cats::Vector,
+        sat_df::DataFrame,
+    )
     t_row_indices = _build_sector_indices(regions_clean, sectors)
     fd_col_indices = _build_category_indices(regions_clean, fd_cats)
     va_row_indices = _build_category_indices(regions_clean, va_cats)
@@ -1097,35 +849,51 @@ function _construct_IO(
     return MRIO(entries.A, entries.T, entries.VA, entries.FD, entries.L, entries.X, entries.env)
 end
 
+function _construct_IO(
+        V, U, Y, VA,
+        regions::Vector,
+        sectors::Vector,
+        va_cats::Vector,
+        fd_cats::Vector,
+        Q_SUT::Matrix{Float64},
+        sat_df::DataFrame
+    )
+    matrices = _calculate_io_matrices(V, U, Y, VA, Q_SUT)
+    matrices_clean, keep_country = _filter_empty_countries(
+        matrices, length(regions), length(sectors), length(fd_cats), length(va_cats)
+    )
+    large = size(matrices.Z, 1) > 1000
+    matrices = nothing
+    large && GC.gc()
+    return _build_mrio_from_clean(matrices_clean, regions[keep_country], sectors, va_cats, fd_cats, sat_df)
+end
+
 
 """
-    parse_gloria(path::String, year::Int; version::Integer = 60, price::AbstractPrice = BasePrice(), country_names::String = "gloria")
+    parse_gloria(path::String, year::Integer; version::Integer = 60, readme = nothing, country_names::String = "gloria")
 
-Parse raw GLORIA SUT tables for `year` found at `path` (a directory, a year
-subdirectory layout, or a direct `.zip` archive), read the Excel readme
-metadata (`version`), parse the satellite accounts, and construct a complete
-`MRIO` database.
+Internal GLORIA loader backing [`Gloria`](@ref). Resolves `path` once via
+[`GloriaSource`](@ref), parses the SUT tables and satellite accounts through
+[`entry_bytes`](@ref), reads metadata from [`readme_path`](@ref), and builds
+the complete [`MRIO`](@ref) database.
 
 - `version`: GLORIA release number (e.g. `60`), matched against file names.
-- `price`: `BasePrice()` (base-price `Markup001(full)` files) or `PPrice()`
-  (purchaser-price `Markup005(full)` files, including satellites).
+- `readme`: optional path overriding readme discovery.
 - `country_names`: `"gloria"` uses the readme `Region_acronyms` column,
   anything else uses `Region_names`.
 """
-function parse_gloria(path::String, year::Int; version = 60, price = BasePrice(), country_names = "gloria")
-    # Resolve the correct base path (handling year subdirectory if needed)
-    t_file = gloria_result_file("T", year, version, get_extension(price))
-    if isfile(path) && !is_gloria_zip_path(path)
-        throw(ParserError("Unsupported GLORIA source file (expected .zip): $path"))
-    end
-    direct_zip = isfile(path) && is_gloria_zip_path(path)
-    base_path = direct_zip ? dirname(path) : resolve_gloria_base_path(path, year, version, t_file)
+function parse_gloria(
+        path::String,
+        year::Integer;
+        version::Integer = 60,
+        readme::Union{Nothing, AbstractString} = nothing,
+        country_names::String = "gloria",
+    )
+    src = GloriaSource(path; year = year, version = version, readme = readme)
 
-    sut_path = direct_zip ? path : base_path
-    (S, U, Y, VA) = parse_gloria_sut(sut_path; year = year, version = version, price = price)
+    (S, U, Y, VA) = _parse_sut(src)
 
-    # Find the readme file
-    gloria_meta_path = find_readme_path(base_path, version, path)
+    gloria_meta_path = readme_path(src)
 
     # Regions (blank cells stay positional so labels cannot shift silently)
     df_regions = DataFrame(XLSX.readtable(gloria_meta_path, "Regions"))
@@ -1162,35 +930,28 @@ function parse_gloria(path::String, year::Int; version = 60, price = BasePrice()
     units = collect_nonmissing_strings(df_sat, :Sat_unit)
     sat_df = DataFrame(Stressor = stressors, Source = sources, Unit = units)
 
-    # Find and parse satellite files
-    sat_path, is_unzipped = find_satellite_path(base_path, version, year)
-    q_suffix = gloria_satellite_suffix("T", year, version, price)
-
-    Q_SUT = read_satellites(is_unzipped, sat_path, q_suffix; n_regions = n_regions, n_sectors = n_sectors)
+    q_bytes = entry_bytes(src, :Q)
+    q_name = _entry_suffix(:Q, src.year, src.version)
+    Q_SUT = parse(QFile(), q_bytes; n_regions = n_regions, n_sectors = n_sectors, fname = q_name)
+    q_bytes = nothing
     size(Q_SUT, 1) == nrow(sat_df) ||
         throw(ParserError("Satellites sheet lists $(nrow(sat_df)) indicators but the satellite table has $(size(Q_SUT, 1)) rows"))
 
     @info "Constructing MRIO"
-    return _construct_IO(S, U, Y, VA, regions, sectors, va_cats, fd_cats, Q_SUT, sat_df)
-end
-
-function read_satellites(::Type{Zipped}, sat_path, q_suffix; n_regions, n_sectors)
-    return open(sat_path, "r") do io
-        mmap_data = Mmap.mmap(io)
-        sat_zip = za.ZipReader(mmap_data)
-
-        q_bytes = read_entry_in_zip(sat_zip, q_suffix, sat_path)
-
-        return parse(QFile(), q_bytes; n_regions = n_regions, n_sectors = n_sectors)
-    end
-end
-
-function read_satellites(::Type{Unzipped}, sat_path, q_suffix; n_regions, n_sectors)
-    q_file = find_file_in_dir(sat_path, q_suffix)
-
-    q_bytes = mmap_file(q_file)
-
-    return parse(QFile(), q_bytes; n_regions = n_regions, n_sectors = n_sectors)
+    matrices = _calculate_io_matrices(S, U, Y, VA, Q_SUT)
+    S = nothing
+    U = nothing
+    Y = nothing
+    VA = nothing
+    Q_SUT = nothing
+    large = size(matrices.Z, 1) > 1000
+    large && GC.gc()
+    matrices_clean, keep_country = _filter_empty_countries(
+        matrices, length(regions), length(sectors), length(fd_cats), length(va_cats)
+    )
+    matrices = nothing
+    large && GC.gc()
+    return _build_mrio_from_clean(matrices_clean, regions[keep_country], sectors, va_cats, fd_cats, sat_df)
 end
 
 end # Module End

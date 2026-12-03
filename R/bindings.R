@@ -48,9 +48,15 @@ Eora <- function(path) {
 #' Load and construct complete Gloria MRIO database
 #'
 #' @title Load Gloria database
-#' @description Load and construct complete Gloria MRIO database from a file directory.
+#' @description Load and construct a complete GLORIA MRIO database from a
+#'   `.jld2`/`.jdl2` cache, an unzipped folder (year folder or its parent), or
+#'   a direct MRIO `.zip` archive. When both an unzipped folder and a `.zip`
+#'   archive exist, the unzipped folder wins. The ZIP path inflates entries
+#'   serially; the fast routes are unzipping once (memory-mapped folder reads)
+#'   or using the JLD2 cache.
 #'
-#' @param path A character string representing the directory path containing Gloria database files.
+#' @param path A character string representing a `.jld2`/`.jdl2` cache file,
+#'   a GLORIA year folder or its parent folder, or a direct MRIO `.zip` archive.
 #' @param version An integer specifying the Gloria version (e.g. 60).
 #' @param year An integer specifying the database year.
 #'
@@ -142,51 +148,18 @@ MRIO <- function(Z, Y, VA, X = NULL) {
   wrap_julia_object(res)
 }
 
-#' Parse Gloria database files
-#'
-#' @title Parse Gloria database
-#' @description Parse Gloria database files for a given year.
-#'
-#' @param path A character string representing the directory path containing Gloria database files.
-#' @param year An integer specifying the database year.
-#' @param version An integer specifying the Gloria version (default: 60).
-#'
-#' @return An MRIO object wrapping the Julia MRIO database.
-#' @export
-#'
-#' @examples
-#' \dontrun{
-#' db <- parse_gloria("data/GLORIA/", 2019, version = 60)
-#' }
-parse_gloria <- function(path, year, version = 60) {
-  if (!is.character(path) || length(path) != 1) {
-    stop("Argument 'path' must be a single character string.", call. = FALSE)
-  }
-  if (!is.numeric(year) || length(year) != 1) {
-    stop("Argument 'year' must be an integer.", call. = FALSE)
-  }
-  if (!is.numeric(version) || length(version) != 1) {
-    stop("Argument 'version' must be an integer.", call. = FALSE)
-  }
-  path <- normalizePath(path, mustWork = FALSE)
-
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.parse_gloria", path, as.integer(year), version = as.integer(version))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
-}
-
 #' Parse Gloria Supply-Use Tables (SUT) files
 #'
 #' @title Parse Gloria SUT
-#' @description Parse Gloria Supply-Use Tables (SUT) files for a given year.
+#' @description Parse GLORIA Supply-Use Tables (SUT) files for a given year
+#'   from a year folder, its parent folder, or a direct MRIO `.zip` archive.
+#'   When both an unzipped folder and a `.zip` archive exist, the unzipped
+#'   folder wins. The ZIP path inflates entries serially; the fast routes are
+#'   unzipping once (memory-mapped folder reads) or using the JLD2 cache via
+#'   [Gloria()].
 #'
-#' @param path A character string representing the directory path containing Gloria database files.
+#' @param path A character string representing a GLORIA year folder, its parent
+#'   folder, or a direct MRIO `.zip` archive.
 #' @param year An integer specifying the database year.
 #' @param version An integer specifying the Gloria version (default: 60).
 #'
