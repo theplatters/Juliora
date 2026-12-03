@@ -9,7 +9,7 @@ using Tables
 using PrecompileTools
 
 
-export Eora, Gloria, MRIO, assemble_mrio, parse_gloria_sut, save_gloria_cache, load_gloria_cache, EnvironmentalExtension, groupby, aggregate, filter_rows, filter_cols, drop, drop!
+export Eora, Gloria, MRIO, assemble_mrio, parse_gloria_sut, save_gloria_cache, load_gloria_cache, EnvironmentalExtension, groupby, aggregate, filter_rows, filter_cols, filter_sectors, drop, drop!
 export MatrixEntry, SeriesEntry
 export solve_leontief, sum_rows, sum_cols
 export filter_matrix, to_long_dataframe, from_long_dataframe, groupby_matrix, sum_by_country, sum_by_sector, add_calculated_column, pivot_matrix_to_wide, matrix_summary, country_summary, environmental_impact, induced_production
@@ -122,11 +122,14 @@ export make_named_tuple, make_named_tuple_vector
         mkpath(sut_dir)
         mkpath(sat_dir)
 
-        t_mat = fill(1.0, 8, 8)
+        t_mat = zeros(Float64, 8, 8)
         t_mat[1, 3] = 10.0
         t_mat[2, 4] = 10.0
         t_mat[5, 7] = 10.0
         t_mat[6, 8] = 10.0
+        for r in (3, 4, 7, 8), c in (1, 2, 5, 6)
+            t_mat[r, c] = 1.0
+        end
         t_csv = join([join(t_mat[i, :], ",") for i in 1:8], "\n") * "\n"
         y_csv = join([join(fill(0.5, 12), ",") for _ in 1:8], "\n") * "\n"
         va_row = "1.0,1.0,0.0,0.0,1.0,1.0,0.0,0.0"

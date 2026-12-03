@@ -348,3 +348,71 @@ stressors(env::EnvironmentalExtension) = stressors(env.F.row_indices)
 stressors(mrio::MRIO) = mrio.env === nothing ? String[] : stressors(mrio.env)
 
 const stressor = stressors
+
+function _require_square_mrio(mrio::MRIO)
+    nrows, ncols = size(mrio.T.data)
+    nrows == ncols || throw(
+        ArgumentError("filter_sectors requires a square MRIO, got $(nrows)×$(ncols)")
+    )
+    return nrows
+end
+
+"""
+    filter_sectors(mrio::MRIO, mask::AbstractVector{Bool}) -> MRIO
+    filter_sectors(predicate, mrio::MRIO) -> MRIO
+
+Filter an [`MRIO`](@ref) to a closed sub-economy defined by a sector mask or a
+predicate applied to each sector's label `NamedTuple`.
+
+The same sector mask is applied to both rows and columns so the resulting
+`MRIO` is always square. Every field is sliced directly from the parent and
+never re-derived:
+- `A` and `T`: sliced on both rows and columns (`[mask, mask]`)
+- `FD`: rows sliced (`[mask, :]`), final-demand columns untouched
+- `VA`: columns sliced (`[:, mask]`), value-added rows untouched
+- `X`: parent total output sliced (`[mask]`)
+- `env`: `env.F` and `env.A` columns sliced (`[:, mask]`) with stressor rows
+  untouched, or `nothing` if the parent has no environmental extension
+- `L`: a new lazy [`LeontiefFactorization`](@ref) constructed from `A_sub`
+
+# Closed Sub-Economy Semantics
+Excluded sectors are treated as exogenous: their supply chains leak out of the
+filtered system. Consequently `X_sub != rowsum(Z_sub) + rowsum(Y_sub)`; the
+gap equals intermediate sales to excluded sectors. If you want global
+multipliers restricted to a subset of countries or sectors rather than a closed
+sub-economy, use [`induced_production`](@ref) on the full `MRIO`.
+
+# Throws
+- `ArgumentError`: if `mrio` is non-square (for example after
+  `aggregate(mrio, cols; dims = 1)`), if `mask` selects no sectors, or if
+  `length(mask)` does not match the number of sectors.
+"""
+function filter_sectors(mrio::MRIO, mask::AbstractVector{Bool})::MRIO
+    n = _require_square_mrio(mrio)
+    length(mask) == n || throw(
+        ArgumentError("mask length ($(length(mask))) must match the number of sectors ($n)")
+    )
+    any(mask) || throw(
+        ArgumentError("filter_sectors produced an empty selection; at least one sector must be selected")
+    )
+
+    A_sub = mrio.A[mask, mask]
+    T_sub = mrio.T[mask, mask]
+    FD_sub = mrio.FD[mask, :]
+    VA_sub = mrio.VA[:, mask]
+    X_sub = mrio.X[mask]
+    L_sub = LeontiefFactorization(A_sub)
+    env_sub = if mrio.env === nothing
+        nothing
+    else
+        EnvironmentalExtension(mrio.env.F[:, mask], mrio.env.A[:, mask])
+    end
+
+    return MRIO(A_sub, T_sub, VA_sub, FD_sub, L_sub, X_sub, env_sub)
+end
+
+function filter_sectors(predicate, mrio::MRIO)::MRIO
+    _require_square_mrio(mrio)
+    mask = Bool[predicate(NamedTuple(row)) for row in eachrow(mrio.T.row_indices)]
+    return filter_sectors(mrio, mask)
+end

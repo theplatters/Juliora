@@ -1365,58 +1365,105 @@ stressor <- function(x) {
   stressors(x)
 }
 
-#' Filter MRIO rows or columns
+#' Filter an MRIO database to a closed sub-economy
+#'
+#' @title Filter MRIO sectors
+#' @description Filter an MRIO database to a closed sub-economy defined by a
+#'   logical sector mask. The same mask is applied to both rows and columns of
+#'   `A` and `T`, rows of `FD` (final-demand columns untouched), columns of `VA`
+#'   (value-added rows untouched), `X`, and columns of `env$F` and `env$A`
+#'   (stressor rows untouched; `NULL` is preserved when the parent has no
+#'   environmental extension). Every field is sliced from the parent rather than
+#'   re-derived, and `L` is a new lazy `LeontiefFactorization` of `A_sub`.
+#'
+#'   Excluded sectors are treated as exogenous: their supply chains leak out of
+#'   the filtered system, so `X` of the filtered MRIO differs from
+#'   `rowSums(Z) + rowSums(Y)` by intermediate sales to excluded sectors. If you
+#'   want global multipliers restricted to a subset rather than a closed
+#'   sub-economy, use [induced_production()] on the full MRIO.
+#'
+#' @param mrio An MRIO object.
+#' @param mask A logical vector with one entry per sector (no `NA` values).
+#'
+#' @return A square MRIO object representing the closed sub-economy.
+#' @export
+#'
+#' @examples
+#' \dontrun{
+#' mask <- mrio$Z$row_indices$Sector == "Agriculture"
+#' sub_mrio <- filter_sectors(mrio, mask)
+#' }
+filter_sectors <- function(mrio, mask) {
+  if (!inherits(mrio, "MRIO")) {
+    stop("Argument 'mrio' must be an MRIO object.", call. = FALSE)
+  }
+  if (!is.logical(mask) || !is.null(dim(mask)) || anyNA(mask)) {
+    stop("Argument 'mask' must be a logical vector with no NA values.", call. = FALSE)
+  }
+
+  get_julia_connection()
+
+  # Length-1 R logicals cross JuliaConnectoR as scalar Bool rather than
+  # Vector{Bool}; wrap them so Julia always receives an AbstractVector{Bool}.
+  mask_jl <- if (length(mask) == 1L) {
+    JuliaConnectoR::juliaCall("Base.vect", as.logical(mask))
+  } else {
+    as.logical(mask)
+  }
+
+  res <- tryCatch({
+    JuliaConnectoR::juliaCall(
+      "Juliora.filter_sectors",
+      unwrap_julia_object(mrio),
+      mask_jl
+    )
+  }, error = function(e) {
+    stop("Julia Error: ", e$message, call. = FALSE)
+  })
+
+  wrap_julia_object(res)
+}
+
+#' Filter sectors of an MRIO database
+#'
+#' @title Filter MRIO sectors using dplyr syntax
+#' @description Filter an MRIO database to a closed sub-economy by evaluating
+#'   `dplyr::filter()` predicates on the sector label frame and applying the
+#'   resulting mask to both sector dimensions via [filter_sectors()].
+#'   Country-keyed category dimensions (final-demand columns and value-added
+#'   rows) are never filtered, so predicates on sector-only columns such as
+#'   `Sector == "Agriculture"` work directly.
+#'
+#'   Excluded sectors are treated as exogenous: their supply chains leak out of
+#'   the filtered system, so total output `X` of the filtered MRIO differs from
+#'   `rowSums(Z) + rowSums(Y)` by intermediate sales to excluded sectors. If you
+#'   want global multipliers restricted to a subset rather than a closed
+#'   sub-economy, use [induced_production()] on the full MRIO.
 #'
 #' @param .data An MRIO object.
-#' @param ... Logical expressions.
-#' @param .dims Dimension to filter: 1 for rows, 2 for columns.
-#' @return A filtered MRIO object.
+#' @param ... Logical expressions evaluated on the sector label frame
+#'   (`.data$Z$row_indices`). Passing `.dims` is no longer supported and raises
+#'   an error.
+#'
+#' @return A square MRIO object representing the closed sub-economy.
 #' @exportS3Method dplyr::filter
-filter.MRIO <- function(.data, ..., .dims = 1) {
-  if (length(.dims) != 1 || is.na(.dims) || !.dims %in% c(1, 2)) {
-    stop("Argument '.dims' must be 1 (rows) or 2 (columns).", call. = FALSE)
+#'
+#' @examples
+#' \dontrun{
+#' sub_mrio <- dplyr::filter(mrio, Sector == "Agriculture")
+#' }
+filter.MRIO <- function(.data, ...) {
+  dots <- as.list(substitute(list(...)))[-1]
+  if (".dims" %in% names(dots)) {
+    stop(
+      "filter() on an MRIO always filters sectors on both dimensions; .dims is no longer supported",
+      call. = FALSE
+    )
   }
-  warning("Filtering an MRIO does not preserve the environmental extension; ",
-    "the result has no attached environmental data.", call. = FALSE)
-  if (.dims == 2) {
-    warning("For column filtering (.dims = 2), the VA mask assumes row and ",
-      "column metadata coincide (square MRIO convention).", call. = FALSE)
-  }
-  warning("Filtered (non-square) MRIO results carry placeholder ",
-    "technical-coefficient (A) and Leontief (L) factors.", call. = FALSE)
-  meta <- if (.dims == 1) .data$Z$row_indices else .data$Z$col_indices
+  meta <- .data$Z$row_indices
   meta$.row_idx_temp <- seq_len(nrow(meta))
   filtered_meta <- dplyr::filter(meta, ...)
   mask <- logical(nrow(meta))
   mask[filtered_meta$.row_idx_temp] <- TRUE
-  if (!any(mask)) {
-    stop("filter() on MRIO produced an empty selection; an MRIO requires at least one remaining row/column.", call. = FALSE)
-  }
-
-  get_julia_connection()
-  if (.dims == 1) {
-    new_Z <- .data$Z[mask, ]
-    new_Y <- .data$Y[mask, ]
-    new_VA <- .data$VA
-    new_X <- .data$X
-    res <- JuliaConnectoR::juliaCall(
-      "Juliora.MRIO",
-      Z = unwrap_julia_object(new_Z),
-      Y = unwrap_julia_object(new_Y),
-      VA = unwrap_julia_object(new_VA),
-      X = unwrap_julia_object(new_X)
-    )
-  } else {
-    new_Z <- .data$Z[, mask]
-    new_VA <- .data$VA[, mask]
-    new_X <- .data$X[mask]
-    res <- JuliaConnectoR::juliaCall(
-      "Juliora.MRIO",
-      Z = unwrap_julia_object(new_Z),
-      Y = unwrap_julia_object(.data$Y),
-      VA = unwrap_julia_object(new_VA),
-      X = unwrap_julia_object(new_X)
-    )
-  }
-  wrap_julia_object(res)
+  filter_sectors(.data, mask)
 }
