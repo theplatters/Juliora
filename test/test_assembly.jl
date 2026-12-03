@@ -134,6 +134,40 @@
         @test_throws DimensionMismatch Juliora.assemble_mrio!(; Z = z, Y = y, VA = va, A_buf = zeros(3, 3))
         @test_throws DimensionMismatch Juliora.assemble_mrio!(; Z = z, Y = y, VA = va, F = f, env_A_buf = zeros(1, 2))
         @test_throws DimensionMismatch Juliora.assemble_mrio!(; Z = z, Y = y, VA = va, x_buf = zeros(3))
+
+        # assemble_mrio! takes ownership of Vector{Float64} and SeriesEntry{Vector{Float64}} without copying
+        x_f64 = [18.0, 28.0]
+        m_own_vec = Juliora.assemble_mrio!(; Z = z, Y = y, VA = va, X = x_f64)
+        @test m_own_vec.X.data === x_f64
+
+        x_se_f64 = SeriesEntry([18.0, 28.0], sec_idx)
+        m_own_se = Juliora.assemble_mrio!(; Z = z, Y = y, VA = va, X = x_se_f64)
+        @test m_own_se.X === x_se_f64
+        @test m_own_se.X.data === x_se_f64.data
+
+        # Non-Float64 Real vectors and SeriesEntries convert cleanly to Vector{Float64}
+        m_int_vec = @inferred assemble_mrio(; Z = z, Y = y, VA = va, X = [18, 28])
+        @test m_int_vec.X.data isa Vector{Float64}
+        @test m_int_vec.X.data == [18.0, 28.0]
+
+        m_int_se = @inferred assemble_mrio(; Z = z, Y = y, VA = va, X = SeriesEntry([18, 28], sec_idx))
+        @test m_int_se.X.data isa Vector{Float64}
+        @test m_int_se.X.data == [18.0, 28.0]
+
+        m_mut_int_se = @inferred Juliora.assemble_mrio!(; Z = z, Y = y, VA = va, X = SeriesEntry([18, 28], sec_idx))
+        @test m_mut_int_se.X.data isa Vector{Float64}
+        @test m_mut_int_se.X.data == [18.0, 28.0]
+
+        # Dispatch helpers are type-stable and reject invalid argument types
+        @test (@inferred Juliora._resolve_total_output!(nothing, z, y, nothing)) isa SeriesEntry{Vector{Float64}}
+        @test (@inferred Juliora._resolve_total_output!(x_se_f64, z, y, nothing)) === x_se_f64
+        @test (@inferred Juliora._resolve_total_output!([18, 28], z, y, nothing)) isa SeriesEntry{Vector{Float64}}
+        @test (@inferred Juliora._assemble_env!(nothing, x_f64, nothing)) === nothing
+        @test (@inferred Juliora._assemble_env!(f, x_f64, nothing)) isa EnvironmentalExtension
+
+        @test_throws MethodError assemble_mrio(; Z = z, Y = y, VA = va, F = "bad")
+        @test_throws MethodError assemble_mrio(; Z = z, Y = y, VA = va, X = "bad")
+        @test_throws MethodError assemble_mrio(; Z = z, Y = y, VA = va, X = SeriesEntry(["a", "b"], sec_idx))
     end
 
     @testset "deleted legacy helpers are gone" begin

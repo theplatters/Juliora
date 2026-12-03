@@ -5,7 +5,7 @@
 function _compute_total_output!(
         x::Vector{Float64},
         Z::AbstractMatrix{Float64},
-        Y::AbstractMatrix{Float64}
+        Y::AbstractMatrix{Float64},
     )
     nrows = size(Z, 1)
     fill!(x, 0.0)
@@ -25,7 +25,7 @@ end
 function _compute_coefficients!(
         dest::Matrix{Float64},
         src::AbstractMatrix{Float64},
-        x::AbstractVector{Float64}
+        x::AbstractVector{Float64},
     )
     nrows, ncols = size(src)
     @inbounds for j in 1:ncols
@@ -44,12 +44,51 @@ function _compute_coefficients!(
     return dest
 end
 
+_validate_env_flows(::Nothing, ::Int) = nothing
+function _validate_env_flows(F::MatrixEntry, ncols::Int)
+    size(F.data, 2) == ncols || throw(
+        DimensionMismatch(
+            "F has $(size(F.data, 2)) columns but Z has $ncols columns; " *
+                "F must have one column per Z column"
+        )
+    )
+    return nothing
+end
+
+function _validate_total_output(::Nothing, nrows::Int, ncols::Int)
+    nrows == ncols || throw(
+        ArgumentError(
+            "non-square Z ($(nrows)×$(ncols)) requires an explicit total output vector X"
+        )
+    )
+    return nothing
+end
+
+function _validate_total_output(
+        X::SeriesEntry{<:AbstractVector{<:Real}},
+        nrows::Int,
+        ncols::Int,
+    )
+    return _validate_total_output(X.data, nrows, ncols)
+end
+
+function _validate_total_output(X::AbstractVector{<:Real}, ::Int, ncols::Int)
+    x_len = length(X)
+    x_len == ncols || throw(
+        DimensionMismatch(
+            "X has length $x_len but Z has $ncols columns; " *
+                "X must have one entry per Z column"
+        )
+    )
+    return nothing
+end
+
 function _validate_assembly_inputs(
         Z::MatrixEntry,
         Y::MatrixEntry,
         VA::MatrixEntry,
-        F::Union{MatrixEntry, Nothing},
-        X::Union{SeriesEntry, AbstractVector{<:Real}, Nothing},
+        F,
+        X,
     )
     nrows, ncols = size(Z.data)
     size(Y.data, 1) == nrows || throw(
@@ -64,31 +103,96 @@ function _validate_assembly_inputs(
                 "VA must have one column per Z column"
         )
     )
-    if F !== nothing
-        size(F.data, 2) == ncols || throw(
-            DimensionMismatch(
-                "F has $(size(F.data, 2)) columns but Z has $ncols columns; " *
-                    "F must have one column per Z column"
-            )
-        )
-    end
-    if nrows != ncols && X === nothing
-        throw(
-            ArgumentError(
-                "non-square Z ($(nrows)×$(ncols)) requires an explicit total output vector X"
-            )
-        )
-    end
-    if X !== nothing
-        x_len = X isa SeriesEntry ? length(X.data) : length(X)
-        x_len == ncols || throw(
-            DimensionMismatch(
-                "X has length $x_len but Z has $ncols columns; " *
-                    "X must have one entry per Z column"
-            )
-        )
-    end
+    _validate_env_flows(F, ncols)
+    _validate_total_output(X, nrows, ncols)
     return nothing
+end
+
+_prepare_x_buf(::Nothing, ncols::Int) = Vector{Float64}(undef, ncols)
+function _prepare_x_buf(buf::Vector{Float64}, ncols::Int)
+    length(buf) == ncols ||
+        throw(DimensionMismatch("x_buf has length $(length(buf)), expected $ncols"))
+    return buf
+end
+
+function _prepare_matrix_buf(::Nothing, nrows::Int, ncols::Int, ::AbstractString)
+    return Matrix{Float64}(undef, nrows, ncols)
+end
+function _prepare_matrix_buf(
+        buf::Matrix{Float64},
+        nrows::Int,
+        ncols::Int,
+        name::AbstractString,
+    )
+    size(buf) == (nrows, ncols) ||
+        throw(DimensionMismatch("$name has size $(size(buf)), expected ($nrows, $ncols)"))
+    return buf
+end
+
+function _resolve_total_output!(
+        ::Nothing,
+        Z::MatrixEntry,
+        Y::MatrixEntry,
+        x_buf,
+    )::SeriesEntry{Vector{Float64}}
+    buf = _prepare_x_buf(x_buf, size(Z.data, 2))
+    _compute_total_output!(buf, Z.data, Y.data)
+    return SeriesEntry(buf, Z.col_indices)
+end
+
+function _resolve_total_output!(
+        X::SeriesEntry{Vector{Float64}},
+        ::MatrixEntry,
+        ::MatrixEntry,
+        _,
+    )::SeriesEntry{Vector{Float64}}
+    return X
+end
+
+function _resolve_total_output!(
+        X::SeriesEntry{<:AbstractVector{<:Real}},
+        ::MatrixEntry,
+        ::MatrixEntry,
+        _,
+    )::SeriesEntry{Vector{Float64}}
+    return SeriesEntry(collect(Float64, X.data), X.col_indices)
+end
+
+function _resolve_total_output!(
+        X::Vector{Float64},
+        Z::MatrixEntry,
+        ::MatrixEntry,
+        _,
+    )::SeriesEntry{Vector{Float64}}
+    return SeriesEntry(X, Z.col_indices)
+end
+
+function _resolve_total_output!(
+        X::AbstractVector{<:Real},
+        Z::MatrixEntry,
+        ::MatrixEntry,
+        _,
+    )::SeriesEntry{Vector{Float64}}
+    return SeriesEntry(collect(Float64, X), Z.col_indices)
+end
+
+_copy_total_output(::Nothing) = nothing
+function _copy_total_output(X::SeriesEntry{<:AbstractVector{<:Real}})
+    return SeriesEntry(collect(Float64, X.data), copy(X.col_indices))
+end
+_copy_total_output(X::AbstractVector{<:Real}) = collect(Float64, X)
+
+_assemble_env!(::Nothing, ::Vector{Float64}, _) = nothing
+function _assemble_env!(
+        F::MatrixEntry,
+        x::Vector{Float64},
+        env_A_buf,
+    )::EnvironmentalExtension
+    n_stressors, ncols = size(F.data)
+    env_A_data = _prepare_matrix_buf(env_A_buf, n_stressors, ncols, "env_A_buf")
+    _compute_coefficients!(env_A_data, F.data, x)
+    env_A_entry = MatrixEntry(env_A_data, F.col_indices, F.row_indices)
+    return EnvironmentalExtension(F, env_A_entry)
 end
 
 """
@@ -96,7 +200,8 @@ end
 
 Internal mutating MRIO assembly entry point for parsers that own their buffers.
 May overwrite `A_buf`, `env_A_buf`, and `x_buf` when provided, and takes
-ownership of `X` when given as a `Vector{Float64}` without copying.
+ownership of `X` when given as a `Vector{Float64}` or
+`SeriesEntry{Vector{Float64}}` without copying.
 
 Public callers should use [`assemble_mrio`](@ref).
 """
@@ -104,66 +209,29 @@ function assemble_mrio!(;
         Z::MatrixEntry,
         Y::MatrixEntry,
         VA::MatrixEntry,
-        F::Union{MatrixEntry, Nothing} = nothing,
-        X::Union{SeriesEntry, AbstractVector{<:Real}, Nothing} = nothing,
-        A_buf::Union{Matrix{Float64}, Nothing} = nothing,
-        env_A_buf::Union{Matrix{Float64}, Nothing} = nothing,
-        x_buf::Union{Vector{Float64}, Nothing} = nothing,
+        F = nothing,
+        X = nothing,
+        A_buf = nothing,
+        env_A_buf = nothing,
+        x_buf = nothing,
     )::MRIO
     _validate_assembly_inputs(Z, Y, VA, F, X)
     nrows, ncols = size(Z.data)
-    is_square = nrows == ncols
 
-    x = if X === nothing
-        buf = if x_buf === nothing
-            Vector{Float64}(undef, ncols)
-        else
-            length(x_buf) == ncols ||
-                throw(DimensionMismatch("x_buf has length $(length(x_buf)), expected $ncols"))
-            x_buf
-        end
-        _compute_total_output!(buf, Z.data, Y.data)
-    elseif X isa SeriesEntry
-        X.data isa Vector{Float64} ? X.data : collect(Float64, X.data)
-    else
-        X isa Vector{Float64} ? X : collect(Float64, X)
-    end
+    X_entry = _resolve_total_output!(X, Z, Y, x_buf)
+    x = X_entry.data
 
     n_zero = count(iszero, x)
     if n_zero > 0
         @warn "MRIO assembly: $n_zero of $(length(x)) sectors have zero total output; setting their A and env.A coefficient columns to 0" n_zero_output = n_zero n_sectors = length(x)
     end
 
-    A_data = if A_buf === nothing
-        Matrix{Float64}(undef, nrows, ncols)
-    else
-        size(A_buf) == (nrows, ncols) ||
-            throw(DimensionMismatch("A_buf has size $(size(A_buf)), expected ($nrows, $ncols)"))
-        A_buf
-    end
+    A_data = _prepare_matrix_buf(A_buf, nrows, ncols, "A_buf")
     _compute_coefficients!(A_data, Z.data, x)
     A_entry = MatrixEntry(A_data, Z.col_indices, Z.row_indices)
 
-    L_entry = is_square ? LeontiefFactorization(A_entry) : nothing
-
-    x_indices = X isa SeriesEntry ? X.col_indices : Z.col_indices
-    X_entry = SeriesEntry(x, x_indices)
-
-    env_entry = if F === nothing
-        nothing
-    else
-        n_stressors = size(F.data, 1)
-        env_A_data = if env_A_buf === nothing
-            Matrix{Float64}(undef, n_stressors, ncols)
-        else
-            size(env_A_buf) == (n_stressors, ncols) ||
-                throw(DimensionMismatch("env_A_buf has size $(size(env_A_buf)), expected ($n_stressors, $ncols)"))
-            env_A_buf
-        end
-        _compute_coefficients!(env_A_data, F.data, x)
-        env_A_entry = MatrixEntry(env_A_data, F.col_indices, F.row_indices)
-        EnvironmentalExtension(F, env_A_entry)
-    end
+    L_entry = nrows == ncols ? LeontiefFactorization(A_entry) : nothing
+    env_entry = _assemble_env!(F, x, env_A_buf)
 
     return MRIO(A_entry, Z, VA, Y, L_entry, X_entry, env_entry)
 end
@@ -186,15 +254,8 @@ function assemble_mrio(;
         Z::MatrixEntry,
         Y::MatrixEntry,
         VA::MatrixEntry,
-        F::Union{MatrixEntry, Nothing} = nothing,
-        X::Union{SeriesEntry, AbstractVector{<:Real}, Nothing} = nothing,
+        F = nothing,
+        X = nothing,
     )::MRIO
-    X_owned = if X === nothing
-        nothing
-    elseif X isa SeriesEntry
-        SeriesEntry(copy(X.data), copy(X.col_indices))
-    else
-        collect(Float64, X)
-    end
-    return assemble_mrio!(; Z = Z, Y = Y, VA = VA, F = F, X = X_owned)
+    return assemble_mrio!(; Z = Z, Y = Y, VA = VA, F = F, X = _copy_total_output(X))
 end
