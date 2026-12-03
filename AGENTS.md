@@ -9,8 +9,10 @@ R bindings live in `R/`, integration scripts in `R/scripts/`, testthat tests in 
 ## Build, Test, and Development Commands
 
 - `julia --project=. -e 'using Pkg; Pkg.instantiate()'`: install Julia dependencies from `Project.toml` and `Manifest.toml`.
-- `julia --project=. -e 'using Pkg; Pkg.test()'`: run the Julia test suite via `test/runtests.jl`.
-- `Rscript -e 'devtools::test()'`: run R `testthat` tests.
+- `julia --project=. -e 'using Pkg; Pkg.test(test_args = ["<group>"])'`: run selected Julia test group(s) via `test/runtests.jl` (or set `JULIORA_TEST_GROUPS="<g1> <g2>"`). **Prefer this during development.**
+- `julia --project=. -e 'using Pkg; Pkg.test()'`: run all default Julia test groups (excludes opt-in `"realdata"`).
+- `Rscript -e 'devtools::test(filter = "<pattern>")'`: run matching R `testthat` test file(s) only (e.g., `filter = "bindings-core"`). **Prefer this during development.**
+- `Rscript -e 'devtools::test()'`: run the full R `testthat` suite.
 - `Rscript -e 'devtools::document()'`: regenerate `man/` files after roxygen changes.
 - `R CMD check .`: run the full R package check, including documentation and examples.
 
@@ -24,7 +26,35 @@ Prefer small, typed Julia methods and clear R validation before calling Julia th
 
 ## Testing Guidelines
 
-Add Julia tests beside related coverage in `test/test_*.jl`, then include new files from `test/runtests.jl` if needed. Add R binding tests in `tests/testthat/test-*.R`. Cover both successful calls and validation or error paths, especially for wrappers that cross the R-Julia boundary.
+### Fast Iteration Workflow
+
+The full test suite is large (especially `graphs` and `gloria`, plus R `JuliaConnectoR` startup). Follow a two-tier workflow:
+
+1. **While iterating/debugging:** Run *only* the affected Julia group(s) with `Pkg.test(test_args = [...])` and/or the affected R file(s) with `devtools::test(filter = "...")`. Do not run the full suite after every edit.
+2. **Skip R tests when only internal Julia code changed:** Only run R `testthat` tests if you changed `R/`, exported Julia APIs called from R, or R–Julia conversion behavior.
+3. **Before finishing/committing:** Run the full default Julia suite (`Pkg.test()`) once as a final check (and full `devtools::test()` if R-facing code changed). Never run the opt-in `"realdata"` group (parses ~37 GB of GLORIA data) unless explicitly asked.
+
+### Source-to-Test Mapping
+
+| Area touched | Targeted test command |
+| --- | --- |
+| `src/matrixentry.jl` | `Pkg.test(test_args = ["matrixentry", "boolean_indexing", "filtering"])` |
+| `src/seriesentry.jl` | `Pkg.test(test_args = ["seriesentry"])` |
+| `src/LeontiefFactorization.jl` | `Pkg.test(test_args = ["leontief"])` |
+| `src/assembly.jl`, `src/mrio.jl` | `Pkg.test(test_args = ["assembly", "eora", "sectors"])` |
+| `src/environmental_extension.jl` | `Pkg.test(test_args = ["environmental"])` |
+| `src/parsers/*` | `Pkg.test(test_args = ["gloria"])` |
+| `src/aggregation.jl` | `Pkg.test(test_args = ["aggregation"])` |
+| `src/analysis.jl` | `Pkg.test(test_args = ["analysis"])` |
+| `src/tidier_integrations.jl` | `Pkg.test(test_args = ["tidier"])` |
+| `src/graph_interface.jl`, `ext/JulioraGraphsExt.jl`, `ext/graph/*` | `Pkg.test(test_args = ["graphs"])` |
+| `R/bindings.R`, `R/zzz.R` | `devtools::test(filter = "bindings-core")` (also `"leontief-helpers"`, `"sectors"`) |
+| `R/dplyr_integrations.R` | `devtools::test(filter = "dplyr_integrations")` |
+| `R/graph_bindings.R` | `devtools::test(filter = "graph_bindings")` |
+
+### Adding New Tests
+
+Add Julia tests beside related coverage in `test/test_*.jl`, and register any new file in `TEST_GROUPS` in `test/runtests.jl`. Add R binding tests in `tests/testthat/test-*.R`. Cover both successful calls and validation or error paths, especially for wrappers that cross the R-Julia boundary.
 
 ## Commit & Pull Request Guidelines
 
