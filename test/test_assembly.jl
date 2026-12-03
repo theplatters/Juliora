@@ -175,5 +175,11 @@
         @test !isdefined(Juliora, :calculate_total_output)
         @test !isdefined(Juliora, :calculate_leontief_factorization)
         @test !hasmethod(EnvironmentalExtension, Tuple{String, Any, Any, Any})
+        @test !isdefined(Juliora.Parser, :_calculate_io_matrices)
+        @test !isdefined(Juliora.Parser, :_find_empty_country_indices)
+        @test !isdefined(Juliora.Parser, :_apply_empty_country_filter)
+        @test !isdefined(Juliora.Parser, :_build_mrio_entries)
+        @test !isdefined(Juliora.Parser, :_construct_IO)
+        @test !isdefined(Juliora.Parser, :_inverse_or_zero)
     end
 end

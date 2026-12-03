@@ -854,19 +854,14 @@ using XLSX
         end
     end
 
-    @testset "_construct_IO" begin
-        # 1. Valid inputs/syntax
+    @testset "sut_to_iot! and GLORIA assembly" begin
+        # 1. Valid inputs (both Vector g and Diagonal S) -> assemble_mrio!
         regions = ["USA", "CHN"]
         sectors = ["Sec1", "Sec2"]
         va_cats = ["VA1", "VA2"]
         fd_cats = ["FD1", "FD2"]
 
-        V = [
-            1.0 0.0 0.0 0.0;
-            0.0 2.0 0.0 0.0;
-            0.0 0.0 3.0 0.0;
-            0.0 0.0 0.0 4.0
-        ]
+        g = [1.0, 2.0, 3.0, 4.0]
         U = [
             0.5 0.0 0.0 0.0;
             0.0 0.5 0.0 0.0;
@@ -885,14 +880,17 @@ using XLSX
             0.0 0.0 2.0 0.0;
             0.0 0.0 0.0 2.0
         ]
-
         Q_SUT = [
             10.0 20.0 30.0 40.0;
             1.0 2.0 3.0 4.0
         ]
         sat_df = DataFrame(Stressor = ["CO2", "Water"], Source = ["Air", "Fresh"], Unit = ["kg", "m3"])
 
-        res = P._construct_IO(V, U, Y, VA, regions, sectors, va_cats, fd_cats, Q_SUT, sat_df)
+        iot = @test_logs P.sut_to_iot!(
+            Diagonal(g), copy(U), copy(Y), copy(VA), copy(Q_SUT),
+            regions, sectors, va_cats, fd_cats, sat_df,
+        )
+        res = @test_logs Juliora.assemble_mrio!(; Z = iot.Z, Y = iot.Y, VA = iot.VA, F = iot.F)
         @test res isa Juliora.MRIO
         @test size(res.T.data) == (4, 4)
         @test size(res.A.data) == (4, 4)
@@ -901,36 +899,113 @@ using XLSX
         @test size(res.env.F.data) == (2, 4)
         @test size(res.env.A.data) == (2, 4)
         @test res.env.F.row_indices == sat_df
+        @test res.X.data ≈ [1.5, 1.5, 1.5, 1.5]
+        @test res.A.data ≈ U ./ res.X.data'
+        @test res.env.A.data ≈ Q_SUT ./ res.X.data'
+        # Lazy L: not factored until used
+        @test res.L isa Juliora.LeontiefFactorization
+        @test res.L.factorization_cache[] === nothing
+        @test Juliora.solve_leontief(res.L, ones(4)) ≈ (I - res.A.data) \ ones(4)
+        @test res.L.factorization_cache[] !== nothing
 
         # 2. Empty inputs
         empty_sat_df = DataFrame(Stressor = String[], Source = String[], Unit = String[])
-        res_empty = P._construct_IO(
+        iot_empty = @test_logs P.sut_to_iot!(
+            Float64[],
             Matrix{Float64}(undef, 0, 0), Matrix{Float64}(undef, 0, 0),
             Matrix{Float64}(undef, 0, 0), Matrix{Float64}(undef, 0, 0),
-            String[], String[], String[], String[],
-            Matrix{Float64}(undef, 0, 0), empty_sat_df
+            String[], String[], String[], String[], empty_sat_df,
+        )
+        res_empty = Juliora.assemble_mrio!(;
+            Z = iot_empty.Z, Y = iot_empty.Y, VA = iot_empty.VA, F = iot_empty.F,
         )
         @test res_empty isa Juliora.MRIO
         @test size(res_empty.T.data) == (0, 0)
         @test size(res_empty.env.F.data) == (0, 0)
-    end
 
-    @testset "degenerate IO warning" begin
-        # Zero row/output sums and negative values emit exactly one warning
-        V = [1.0 0.0; 0.0 0.0]
-        U = [0.5 0.0; 0.0 -1.0]
-        Y = [1.0 0.0; 0.0 0.0]
-        VA = [2.0 0.0; 0.0 0.0]
-        Q_SUT = [10.0 20.0]
-        @test_logs (:warn, r"ParserWarning") P._calculate_io_matrices(V, U, Y, VA, Q_SUT)
+        # 3. Validation of g (length, non-negative) and matrix dimensions
+        @test_throws DimensionMismatch P.sut_to_iot!(
+            [1.0, 2.0], copy(U), copy(Y), copy(VA), copy(Q_SUT),
+            regions, sectors, va_cats, fd_cats, sat_df,
+        )
+        @test_throws ArgumentError P.sut_to_iot!(
+            [1.0, -0.5, 3.0, 4.0], copy(U), copy(Y), copy(VA), copy(Q_SUT),
+            regions, sectors, va_cats, fd_cats, sat_df,
+        )
+        @test_throws DimensionMismatch P.sut_to_iot!(
+            g, zeros(3, 3), copy(Y), copy(VA), copy(Q_SUT),
+            regions, sectors, va_cats, fd_cats, sat_df,
+        )
 
-        # Clean inputs stay silent
-        Vc = [1.0 0.0; 0.0 2.0]
-        Uc = [0.5 0.0; 0.0 0.5]
-        Yc = [1.0 0.0; 0.0 1.0]
-        VAc = [2.0 0.0; 0.0 2.0]
-        Qc = [10.0 20.0]
-        @test_logs P._calculate_io_matrices(Vc, Uc, Yc, VAc, Qc)
+        # 4. Empty country removal (g == 0 for all industries AND U rows/cols all zero)
+        regions3 = ["USA", "DYE", "CHN"]
+        g3 = [1.0, 2.0, 0.0, 0.0, 3.0, 4.0]
+        U3 = zeros(6, 6)
+        U3[1, 1] = 0.5; U3[2, 2] = 0.5; U3[5, 5] = 0.5; U3[6, 6] = 0.5
+        Y3 = zeros(6, 6)
+        Y3[1, 1] = 1.0; Y3[2, 2] = 1.0; Y3[5, 5] = 1.0; Y3[6, 6] = 1.0
+        VA3 = zeros(6, 6)
+        VA3[1, 1] = 2.0; VA3[2, 2] = 2.0; VA3[5, 5] = 2.0; VA3[6, 6] = 2.0
+        Q3 = [10.0 20.0 99.0 99.0 30.0 40.0; 1.0 2.0 9.0 9.0 3.0 4.0]
+
+        iot3 = @test_logs P.sut_to_iot!(
+            g3, U3, Y3, VA3, Q3,
+            regions3, sectors, va_cats, fd_cats, sat_df,
+        )
+        m3 = @test_logs Juliora.assemble_mrio!(; Z = iot3.Z, Y = iot3.Y, VA = iot3.VA, F = iot3.F)
+        @test Juliora.countries(m3) == ["USA", "CHN"]
+        @test size(m3.T.data) == (4, 4)
+        @test size(m3.FD.data) == (4, 4)
+        @test size(m3.VA.data) == (4, 4)
+        @test size(m3.env.F.data) == (2, 4)
+        @test m3.env.F.data == Q_SUT
+
+        # Region with g == 0 but non-zero U row/col is NOT dropped; its columns are zeroed with one warning
+        U_nonempty = copy(U3)
+        U_nonempty[1, 3] = 0.25 # non-zero entry in DYE's column -> DYE not empty
+        iot_ne = @test_logs (:warn, r"2 of 6 industries in non-empty regions have zero supply") P.sut_to_iot!(
+            g3, U_nonempty, copy(Y3), copy(VA3), copy(Q3),
+            regions3, sectors, va_cats, fd_cats, sat_df,
+        )
+        @test Juliora.countries(iot_ne.Z) == ["USA", "DYE", "CHN"]
+        @test all(iszero, iot_ne.Z.data[:, 3:4])
+        @test all(iszero, iot_ne.VA.data[:, 3:4])
+        @test all(iszero, iot_ne.F.data[:, 3:4])
+
+        # 5. Zero-supply industry in a non-empty region -> zeroes Z/VA/F column with one warning,
+        # and downstream assemble_mrio! zeroes A/env.A columns for any zero-output sector with one warning
+        g_zs = [1.0, 0.0, 3.0, 4.0]
+        U_zs = [
+            0.5 0.7 0.0 0.0;
+            0.0 0.0 0.0 0.0;
+            0.0 0.0 0.5 0.0;
+            0.0 0.0 0.0 0.5
+        ]
+        Y_zs = [
+            1.0 0.0 0.0 0.0;
+            0.0 0.0 0.0 0.0;
+            0.0 0.0 1.0 0.0;
+            0.0 0.0 0.0 1.0
+        ]
+        VA_zs = copy(VA)
+        Q_zs = copy(Q_SUT)
+
+        iot_zs = @test_logs (:warn, r"1 of 4 industries in non-empty regions have zero supply") P.sut_to_iot!(
+            g_zs, U_zs, Y_zs, VA_zs, Q_zs,
+            regions, sectors, va_cats, fd_cats, sat_df,
+        )
+        @test iot_zs.Z.data[:, 2] == zeros(4)
+        @test iot_zs.VA.data[:, 2] == zeros(4)
+        @test iot_zs.F.data[:, 2] == zeros(2)
+
+        m_zs = @test_logs (:warn, r"1 of 4 sectors have zero total output") Juliora.assemble_mrio!(;
+            Z = iot_zs.Z, Y = iot_zs.Y, VA = iot_zs.VA, F = iot_zs.F,
+        )
+        @test m_zs.X.data == [1.5, 0.0, 1.5, 1.5]
+        @test m_zs.A.data[:, 2] == zeros(4)
+        @test m_zs.env.A.data[:, 2] == zeros(2)
+        @test !any(isnan, m_zs.A.data)
+        @test !any(isnan, m_zs.env.A.data)
     end
 end
 
@@ -946,10 +1021,25 @@ end
     VA_entry = Juliora.MatrixEntry([2.0;;], indices, va_indices)
     F_entry = Juliora.MatrixEntry([3.0;;], indices, sat_indices)
     mrio = Juliora.assemble_mrio(; Z = Z_entry, Y = Y_entry, VA = VA_entry, F = F_entry)
+    # Materialize L and its inverse before saving to verify L is never written to cache.
+    @test Juliora.solve_leontief(mrio.L, [1.0]) ≈ [1.2]
+    _ = mrio.L.data
+    @test mrio.L.factorization_cache[] !== nothing
+    @test mrio.L.inverse_cache[] !== nothing
 
     mktempdir() do tmpdir
         cache = joinpath(tmpdir, "nested", "mrio.jld2")
         @test Juliora.save_gloria_cache(cache, mrio) == cache
+
+        # Verify v2 schema on disk and that L is never stored
+        JLD2.jldopen(cache, "r") do file
+            @test file["schema"] == P.GLORIA_CACHE_SCHEMA
+            @test file["schema_version"] == 2
+            @test !haskey(file, "L")
+            @test !haskey(file, "mrio")
+            @test all(k -> haskey(file, k), ("A", "T", "VA", "FD", "X", "env"))
+        end
+
         loaded = Juliora.load_gloria_cache(cache)
         @test loaded isa Juliora.MRIO
         @test loaded.T.data == mrio.T.data
@@ -958,15 +1048,36 @@ end
         @test loaded.FD.data == mrio.FD.data
         @test loaded.X.data == mrio.X.data
         @test loaded.env.F.data == mrio.env.F.data
+        @test loaded.env.A.data == mrio.env.A.data
         @test loaded.T.row_indices == mrio.T.row_indices
         @test haskey(loaded.T.row_lookup, (CountryCode = "AAA", Sector = "test"))
+        # Loaded L must be lazy (not factored until first use)
+        @test loaded.L isa Juliora.LeontiefFactorization
+        @test loaded.L.factorization_cache[] === nothing
+        @test loaded.L.inverse_cache[] === nothing
         @test Juliora.solve_leontief(loaded.L, [1.0]) ≈ [1.2]
+        @test loaded.L.factorization_cache[] !== nothing
         @test Juliora.Gloria(cache) isa Juliora.MRIO
         @test Juliora.Gloria(cache, 60, 2019) isa Juliora.MRIO
 
         alias = joinpath(tmpdir, "mrio.jdl2")
         @test Juliora.save_gloria_cache(mrio, alias) == alias
         @test Juliora.load_gloria_cache(alias).T.data == mrio.T.data
+
+        # Non-square MRIO round trip preserves L === nothing and env === nothing
+        ns_col = DataFrame(CountryCode = ["AAA", "BBB"], Sector = ["s1", "s2"])
+        ns_mrio = Juliora.MRIO(;
+            Z = Juliora.MatrixEntry([0.2 0.3], ns_col, indices),
+            Y = Y_entry,
+            VA = Juliora.MatrixEntry([1.0 2.0], ns_col, va_indices),
+            X = [1.0, 2.0],
+        )
+        ns_cache = joinpath(tmpdir, "nonsquare.jld2")
+        @test Juliora.save_gloria_cache(ns_cache, ns_mrio) == ns_cache
+        ns_loaded = Juliora.load_gloria_cache(ns_cache)
+        @test ns_loaded.L === nothing
+        @test ns_loaded.env === nothing
+        @test ns_loaded.A.data ≈ ns_mrio.A.data
 
         # Existing valid caches are replaced, while a directory target is not.
         replacement = Juliora.MRIO(;
@@ -990,22 +1101,45 @@ end
         wrong_schema = joinpath(tmpdir, "wrong.jld2")
         JLD2.jldopen(wrong_schema, "w") do file
             file["schema"] = "other"
-            file["schema_version"] = 1
+            file["schema_version"] = 2
             file["mrio"] = 1
         end
         @test_throws ArgumentError Juliora.load_gloria_cache(wrong_schema)
         missing_fields = joinpath(tmpdir, "missing_fields.jld2")
         JLD2.jldopen(missing_fields, "w") do file
             file["schema"] = "Juliora.GLORIA.MRIO"
+            file["schema_version"] = 2
         end
         @test_throws ArgumentError Juliora.load_gloria_cache(missing_fields)
         wrong_type = joinpath(tmpdir, "wrong_type.jld2")
         JLD2.jldopen(wrong_type, "w") do file
             file["schema"] = "Juliora.GLORIA.MRIO"
-            file["schema_version"] = 1
-            file["mrio"] = 1
+            file["schema_version"] = 2
+            file["A"] = 1
+            file["T"] = mrio.T
+            file["VA"] = mrio.VA
+            file["FD"] = mrio.FD
+            file["X"] = mrio.X
+            file["env"] = nothing
         end
         @test_throws ArgumentError Juliora.load_gloria_cache(wrong_type)
+        # Version-1 cache is rejected with the stale/re-parse error (not migrated)
+        v1_cache = joinpath(tmpdir, "v1_cache.jld2")
+        JLD2.jldopen(v1_cache, "w") do file
+            file["schema"] = "Juliora.GLORIA.MRIO"
+            file["schema_version"] = 1
+            file["mrio"] = mrio
+        end
+        v1_err = try
+            Juliora.load_gloria_cache(v1_cache)
+            nothing
+        catch err
+            err
+        end
+        @test v1_err isa ArgumentError
+        @test occursin("stale or incompatible", v1_err.msg)
+        @test occursin("re-parse", v1_err.msg)
+
         wrong_version = joinpath(tmpdir, "wrong_version.jld2")
         JLD2.jldopen(wrong_version, "w") do file
             file["schema"] = "Juliora.GLORIA.MRIO"

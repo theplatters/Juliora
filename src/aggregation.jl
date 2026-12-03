@@ -1,95 +1,53 @@
 """
-    aggregate(mrio::MRIO, cols; dims::Int = 1, agg_func = sum)
+    aggregate(mrio::MRIO, cols; dims::Int = 1)
 
-Aggregate the components of an MRIO database by specified column names (e.g. `[:Sector]`).
+Aggregate the components of an MRIO database by summing over specified column
+names (e.g. `:Sector` or `[:CountryCode, :Sector]`), then reassembling the
+resulting input-output tables through [`assemble_mrio`](@ref).
 
 # Arguments
 - `mrio::MRIO`: The MRIO database to aggregate.
-- `cols`: A Symbol or Vector{Symbol} specifying the grouping columns in the indices.
-- `dims::Int=1`: Dimension along which to aggregate (1 for rows, 2 for columns).
-- `agg_func`: Aggregation function to apply (default is `sum`).
+- `cols`: A `Symbol` or collection of `Symbol`s specifying the grouping columns in the indices.
+- `dims::Int = 1`: Dimension along which to aggregate (`1` for rows, `2` for columns).
 
 # Returns
-A new `MRIO` instance with aggregated components.
+A new `MRIO` instance with aggregated components. Square results derive total
+output `x = rowsum(Z) + rowsum(Y)` and attach a lazy `LeontiefFactorization`;
+non-square results pass the column total output `X` and set `L = nothing`.
 """
-function aggregate(mrio::MRIO, cols; dims::Int = 1, agg_func = sum)
+function aggregate(mrio::MRIO, cols; dims::Int = 1)
     cols_vec = cols isa Symbol ? [cols] : collect(cols)
     if dims == 1
-        # Aggregating rows of Z/T
-        T_agg = aggregate(groupby(mrio.Z, cols_vec; dims = 1), agg_func)
-
-        # VA columns correspond to sectors
-        VA_agg = aggregate(groupby(mrio.VA, cols_vec; dims = 2), agg_func)
-
-        # FD/Y rows correspond to sectors
-        Y_agg = aggregate(groupby(mrio.Y, cols_vec; dims = 1), agg_func)
-
-        # Determine total output of the columns of T_agg (which are not aggregated)
-        x_cols = mrio.X.data
-
-        # New row dimension is aggregated, so aggregate the output vector for rows
-        x_agg = aggregate(groupby(mrio.X, cols_vec), agg_func).data
-
+        Z_agg = aggregate(groupby(mrio.Z, cols_vec; dims = 1), sum)
+        Y_agg = aggregate(groupby(mrio.Y, cols_vec; dims = 1), sum)
+        VA_agg = mrio.VA
+        F_agg = mrio.env === nothing ? nothing : mrio.env.F
+        X_cols = mrio.X
     elseif dims == 2
-        # Aggregating columns of Z/T
-        T_agg = aggregate(groupby(mrio.Z, cols_vec; dims = 2), agg_func)
-
-        # VA columns correspond to sectors
-        VA_agg = aggregate(groupby(mrio.VA, cols_vec; dims = 2), agg_func)
-
-        # FD/Y columns are final demand categories. Only aggregate if cols exist in col_indices.
-        if all(c -> string(c) in names(mrio.Y.col_indices), cols_vec)
-            Y_agg = aggregate(groupby(mrio.Y, cols_vec; dims = 2), agg_func)
+        Z_agg = aggregate(groupby(mrio.Z, cols_vec; dims = 2), sum)
+        VA_agg = aggregate(groupby(mrio.VA, cols_vec; dims = 2), sum)
+        Y_agg = if all(c -> string(c) in names(mrio.Y.col_indices), cols_vec)
+            aggregate(groupby(mrio.Y, cols_vec; dims = 2), sum)
         else
-            Y_agg = mrio.Y
+            mrio.Y
         end
-
-        # Determine total output of the columns of T_agg (which are aggregated)
-        x_cols = aggregate(groupby(mrio.X, cols_vec), agg_func).data
-
-        # Row dimension is not aggregated
-        x_agg = mrio.X.data
+        F_agg = if mrio.env === nothing
+            nothing
+        else
+            aggregate(groupby(mrio.env.F, cols_vec; dims = 2), sum)
+        end
+        X_cols = aggregate(groupby(mrio.X, cols_vec), sum)
     else
         throw(ArgumentError("dims must be 1 or 2"))
     end
 
-    # Calculate new technical coefficients A_agg = T_agg ./ x_cols'
-    x_cols_safe = replace(x_cols, 0.0 => 1.0)
-    A_agg = MatrixEntry(T_agg.data ./ x_cols_safe', T_agg.col_indices, T_agg.row_indices)
-
-    # Calculate new Leontief factorization L_agg (nothing for non-square systems)
-    if size(A_agg.data, 1) == size(A_agg.data, 2)
-        L_agg = LeontiefFactorization(A_agg)
-    else
-        L_agg = nothing
-    end
-
-    # Aggregate Environmental Extension (env)
-    # The columns of F and A correspond to sectors/countries.
-    # Group env.F columns using cols only when aggregating the column dimension (dims == 2).
-    # A missing environmental extension propagates as nothing.
-    env_agg = if mrio.env === nothing
-        nothing
-    else
-        F_agg = if dims == 2
-            aggregate(groupby(mrio.env.F, cols_vec; dims = 2), agg_func)
-        else
-            mrio.env.F
-        end
-
-        # Calculate new intensities env_A_agg = F_agg ./ x_cols_safe'
-        env_A_agg = MatrixEntry(F_agg.data ./ x_cols_safe', F_agg.col_indices, F_agg.row_indices)
-        EnvironmentalExtension(F_agg, env_A_agg)
-    end
-
-    return MRIO(
-        A_agg,
-        T_agg,
-        VA_agg,
-        Y_agg,
-        L_agg,
-        SeriesEntry(x_agg, T_agg.row_indices),
-        env_agg
+    is_square = size(Z_agg.data, 1) == size(Z_agg.data, 2)
+    return assemble_mrio(;
+        Z = Z_agg,
+        Y = Y_agg,
+        VA = VA_agg,
+        F = F_agg,
+        X = is_square ? nothing : X_cols,
     )
 end
 
