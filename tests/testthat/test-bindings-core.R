@@ -293,34 +293,130 @@ test_that("mrio field access validates names and reads fields", {
   expect_true(is.null(env) || inherits(env, "EnvironmentalExtension"))
 })
 
-test_that("filter on MRIO passes sliced X for non-square results and errors on empty selection", {
+test_that("filter.MRIO and filter_sectors return a closed square sub-economy without warnings", {
   skip_if_not(is_julia_available(), "Julia environment not available for testing")
   mrio <- make_core_mrio()
 
+  # Empty selection errors without warnings (no .dims = 2 case)
   expect_error(
-    suppressWarnings(dplyr::filter(mrio, CountryCode == "ZZZ")),
+    dplyr::filter(mrio, CountryCode == "ZZZ"),
     "empty selection"
   )
   expect_error(
-    suppressWarnings(dplyr::filter(mrio, CountryCode == "ZZZ", .dims = 2)),
+    filter_sectors(mrio, c(FALSE, FALSE)),
     "empty selection"
   )
 
-  # Row filter (.dims = 1): keeps all columns so parent's X is passed intact
-  row_filtered <- suppressWarnings(dplyr::filter(mrio, CountryCode == "USA", .dims = 1))
-  expect_s3_class(row_filtered, "MRIO")
-  expect_equal(dim(row_filtered$Z), c(1, 2))
-  expect_null(row_filtered$L)
-  expect_equal(as.vector(row_filtered$X$data), as.vector(mrio$X$data))
-  expect_equal(as.vector(row_filtered$A$data), as.vector(mrio$A$data[1, ]))
+  # Passing .dims raises an explicit error
+  expect_error(
+    dplyr::filter(mrio, CountryCode == "USA", .dims = 1),
+    "filter\\(\\) on an MRIO always filters sectors on both dimensions; \\.dims is no longer supported"
+  )
+  expect_error(
+    dplyr::filter(mrio, CountryCode == "USA", .dims = 2),
+    "\\.dims is no longer supported"
+  )
 
-  # Column filter (.dims = 2): slices parent's X to the kept columns
-  col_filtered <- suppressWarnings(dplyr::filter(mrio, CountryCode == "USA", .dims = 2))
-  expect_s3_class(col_filtered, "MRIO")
-  expect_equal(dim(col_filtered$Z), c(2, 1))
-  expect_null(col_filtered$L)
-  expect_equal(as.vector(col_filtered$X$data), as.vector(mrio$X$data)[1])
-  expect_equal(as.vector(col_filtered$A$data), as.vector(mrio$A$data[, 1]))
+  # Sector-column predicate works (FD/VA lack a Sector column) and emits no warnings
+  sub_dplyr <- expect_no_warning(dplyr::filter(mrio, Sector == "Agr"))
+  sub_mask <- expect_no_warning(filter_sectors(mrio, c(TRUE, FALSE)))
+
+  for (sub in list(sub_dplyr, sub_mask)) {
+    expect_s3_class(sub, "MRIO")
+    expect_equal(dim(sub$Z), c(1, 1))
+    expect_equal(dim(sub$A), c(1, 1))
+    expect_equal(dim(sub$FD), c(1, 1))
+    expect_equal(dim(sub$VA), c(1, 1))
+    expect_equal(as.character(sub$Z$row_indices$CountryCode), "USA")
+    expect_equal(as.character(sub$Z$row_indices$Sector), "Agr")
+    expect_equal(as.character(sub$Z$col_indices$CountryCode), "USA")
+    expect_equal(as.character(sub$Z$col_indices$Sector), "Agr")
+    expect_equal(as.character(sub$FD$col_indices$Category), "Households")
+    expect_equal(as.character(sub$VA$row_indices$Category), "Value added")
+    expect_equal(as.vector(sub$Z$data), as.vector(mrio$Z$data[1, 1]))
+    expect_equal(as.vector(sub$A$data), as.vector(mrio$A$data[1, 1]))
+    expect_equal(as.vector(sub$X$data), as.vector(mrio$X$data)[1])
+    expect_null(sub$env)
+    expect_s3_class(sub$L, "LeontiefFactorization")
+    expect_equal(
+      as.numeric(solve_leontief(sub$L, matrix(10, nrow = 1, ncol = 1))),
+      10 / (1 - as.numeric(sub$A$data[1, 1])),
+      tolerance = 1e-10
+    )
+  }
+
+  # Length-1 mask works on a 1-sector MRIO
+  sub_one <- expect_no_warning(filter_sectors(sub_mask, TRUE))
+  expect_s3_class(sub_one, "MRIO")
+  expect_equal(dim(sub_one$Z), c(1, 1))
+
+  # Multi-sector closed sub-economy: 4 sectors filtered to 2 sectors
+  idx4 <- data.frame(
+    CountryCode = c("USA", "USA", "DEU", "DEU"),
+    Sector = c("Agr", "Man", "Agr", "Man"),
+    stringsAsFactors = FALSE
+  )
+  fd_idx4 <- data.frame(
+    CountryCode = c("USA", "DEU"),
+    Category = c("Households", "Households"),
+    stringsAsFactors = FALSE
+  )
+  va_idx4 <- data.frame(Category = c("Compensation", "Taxes"), stringsAsFactors = FALSE)
+  mrio4 <- MRIO(
+    MatrixEntry(
+      matrix(c(
+        10, 4, 2, 1,
+        3, 12, 1, 5,
+        1, 2, 8, 3,
+        2, 4, 2, 14
+      ), nrow = 4, byrow = TRUE),
+      idx4, idx4
+    ),
+    MatrixEntry(
+      matrix(c(20, 3, 15, 4, 2, 18, 3, 21), nrow = 4, byrow = TRUE),
+      fd_idx4, idx4
+    ),
+    MatrixEntry(
+      matrix(c(15, 10, 12, 14, 9, 9, 8, 9), nrow = 2, byrow = TRUE),
+      idx4, va_idx4
+    )
+  )
+  sub2 <- expect_no_warning(dplyr::filter(mrio4, Sector == "Agr"))
+  sub2_mask <- expect_no_warning(filter_sectors(mrio4, c(TRUE, FALSE, TRUE, FALSE)))
+  expect_equal(dim(sub2$Z), c(2, 2))
+  expect_equal(as.character(sub2$Z$row_indices$CountryCode), c("USA", "DEU"))
+  expect_equal(as.character(sub2$Z$row_indices$Sector), c("Agr", "Agr"))
+  expect_equal(as.matrix(sub2$A$data), as.matrix(sub2_mask$A$data))
+  y_vec <- c(10, 20)
+  x_sol <- solve_leontief(sub2$L, y_vec)
+  expect_equal(as.numeric((diag(2) - as.matrix(sub2$A$data)) %*% x_sol), y_vec, tolerance = 1e-10)
+})
+
+test_that("filter_sectors validates R arguments and surfaces Julia errors", {
+  expect_error(filter_sectors(list(), c(TRUE, FALSE)), "must be an MRIO object")
+
+  skip_if_not(is_julia_available(), "Julia environment not available for testing")
+  mrio <- make_core_mrio()
+
+  expect_error(filter_sectors(mrio, c(1, 0)), "logical vector with no NA values")
+  expect_error(filter_sectors(mrio, c(TRUE, NA)), "logical vector with no NA values")
+  expect_error(filter_sectors(mrio, matrix(c(TRUE, FALSE), nrow = 1)), "logical vector with no NA values")
+  expect_error(filter_sectors(mrio, TRUE), "mask length")
+  expect_error(filter_sectors(mrio, c(TRUE, FALSE, TRUE)), "mask length")
+
+  # Non-square MRIO rejected
+  row_idx <- data.frame(CountryCode = c("USA", "CHN"), Sector = c("Agr", "Man"), stringsAsFactors = FALSE)
+  col_idx <- data.frame(CountryCode = c("USA", "CHN", "DEU"), Sector = c("Agr", "Man", "Ser"), stringsAsFactors = FALSE)
+  fd_idx <- data.frame(Category = "Households", stringsAsFactors = FALSE)
+  va_idx <- data.frame(Category = "Value added", stringsAsFactors = FALSE)
+  m_ns <- MRIO(
+    MatrixEntry(matrix(c(10, 2, 3, 4, 5, 6), nrow = 2, byrow = TRUE), col_idx, row_idx),
+    MatrixEntry(matrix(c(5, 6), nrow = 2), fd_idx, row_idx),
+    MatrixEntry(matrix(c(2, 3, 1), nrow = 1), col_idx, va_idx),
+    X = c(20, 10, 30)
+  )
+  expect_error(filter_sectors(m_ns, c(TRUE, FALSE)), "square MRIO")
+  expect_error(dplyr::filter(m_ns, CountryCode == "USA"), "square MRIO")
 })
 
 test_that("MRIO validates X and requires X for non-square Z", {

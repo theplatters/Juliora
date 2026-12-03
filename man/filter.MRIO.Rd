@@ -2,20 +2,39 @@
 % Please edit documentation in R/bindings.R
 \name{filter.MRIO}
 \alias{filter.MRIO}
-\title{Filter MRIO rows or columns}
+\title{Filter MRIO sectors using dplyr syntax}
 \usage{
-\method{filter}{MRIO}(.data, ..., .dims = 1)
+\method{filter}{MRIO}(.data, ...)
 }
 \arguments{
 \item{.data}{An MRIO object.}
 
-\item{...}{Logical expressions.}
-
-\item{.dims}{Dimension to filter: 1 for rows, 2 for columns.}
+\item{...}{Logical expressions evaluated on the sector label frame
+(\code{.data$Z$row_indices}). Passing \code{.dims} is no longer supported and raises
+an error.}
 }
 \value{
-A filtered MRIO object.
+A square MRIO object representing the closed sub-economy.
 }
 \description{
-Filter MRIO rows or columns
+Filter an MRIO database to a closed sub-economy by evaluating
+\code{dplyr::filter()} predicates on the sector label frame and applying the
+resulting mask to both sector dimensions via \code{\link[=filter_sectors]{filter_sectors()}}.
+Country-keyed category dimensions (final-demand columns and value-added
+rows) are never filtered, so predicates on sector-only columns such as
+\code{Sector == "Agriculture"} work directly.
+
+Excluded sectors are treated as exogenous: their supply chains leak out of
+the filtered system, so total output \code{X} of the filtered MRIO differs from
+\code{rowSums(Z) + rowSums(Y)} by intermediate sales to excluded sectors. If you
+want global multipliers restricted to a subset rather than a closed
+sub-economy, use \code{\link[=induced_production]{induced_production()}} on the full MRIO.
+}
+\details{
+Filter sectors of an MRIO database
+}
+\examples{
+\dontrun{
+sub_mrio <- dplyr::filter(mrio, Sector == "Agriculture")
+}
 }
