@@ -481,6 +481,18 @@ end
         @test size(e1.FD.data) == (2, 2)
         @test size(e1.env.F.data) == (1, 2)
         @test e2.T.data == e1.T.data
+        # Label columns parsed via CSV.File match expected names and values
+        @test names(e1.T.row_indices) == ["CountryCode", "Industry", "Sector"]
+        @test e1.T.row_indices.CountryCode == ["USA", "CHN"]
+        @test e1.T.row_indices.Industry == ["Agr", "Man"]
+        @test e1.T.row_indices.Sector == ["Primary", "Secondary"]
+        @test names(e1.VA.row_indices) == ["PrimaryInput"]
+        @test e1.VA.row_indices.PrimaryInput == ["Compensation"]
+        @test names(e1.FD.col_indices) == ["CountryCode", "Industry", "Category"]
+        @test e1.FD.col_indices.Category == ["C1", "C2"]
+        @test names(e1.env.F.row_indices) == ["Stressor", "Source"]
+        @test e1.env.F.row_indices.Stressor == ["CO2"]
+        @test e1.env.F.row_indices.Source == ["Fossil"]
         # Lazy L: not factored until first use
         @test e1.L.factorization_cache[] === nothing
         @test solve_leontief(e1.L, [1.0, 1.0]) ≈ (I - e1.A.data) \ [1.0, 1.0]

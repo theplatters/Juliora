@@ -1,7 +1,6 @@
 using Test
 using Juliora
 using DataFrames
-using Tidier
 using LinearAlgebra
 
 @testset "Tidier.jl Integration Tests" begin
@@ -202,4 +201,41 @@ end
     # Frames without the sentinel name are unaffected.
     good = MatrixEntry([1.0 2.0; 3.0 4.0], cols, DataFrame(Country = ["USA", "CHN"]))
     @test size((@filter_rows(good, Country == "USA")).data) == (1, 2)
+end
+
+@testset "Runtime dependencies in Project.toml" begin
+    project_path = joinpath(@__DIR__, "..", "Project.toml")
+    deps = String[]
+    in_deps = false
+    for raw_line in eachline(project_path)
+        line = strip(raw_line)
+        if startswith(line, "[")
+            in_deps = (line == "[deps]")
+            continue
+        end
+        if in_deps && !isempty(line) && !startswith(line, "#") && occursin("=", line)
+            push!(deps, strip(first(split(line, "="))))
+        end
+    end
+
+    # Dev/test/extension/meta packages must not be in runtime [deps]
+    for forbidden in ("BenchmarkTools", "Random", "SparseArrays", "Test", "Tidier", "TidierFiles")
+        @test !(forbidden in deps)
+    end
+    @test "PrecompileTools" in deps
+    @test "TidierData" in deps
+
+    # Every package in [deps] must be referenced by a using/import statement in src/
+    src_dir = joinpath(@__DIR__, "..", "src")
+    src_text = join(
+        [
+            read(joinpath(root, f), String)
+                for (root, _, files) in walkdir(src_dir)
+                for f in files if endswith(f, ".jl")
+        ],
+        "\n",
+    )
+    for dep in deps
+        @test occursin(Regex("\\b(?:using|import)\\b[^\\n]*\\b" * dep * "\\b"), src_text)
+    end
 end

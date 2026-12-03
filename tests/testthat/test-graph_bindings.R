@@ -39,6 +39,7 @@ setup_graph_session <- function() {
     env_dir_jl <- normalizePath(env_dir, winslash = "/")
     JuliaConnectoR::juliaEval("using Pkg")
     JuliaConnectoR::juliaEval(sprintf("Pkg.activate(\"%s\")", env_dir_jl))
+    JuliaConnectoR::juliaEval("Pkg.offline(true); try Pkg.resolve(; io = devnull) finally Pkg.offline(false) end")
     JuliaConnectoR::juliaEval("using Graphs")
     Juliora:::ensure_graphs_loaded()
     TRUE
