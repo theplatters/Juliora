@@ -208,10 +208,70 @@ end
     @test agg1 isa MRIO
     @test agg1.env === nothing
     @test size(agg1.T.data, 1) == 2
-    @test agg1.VA.data ≈ [3.0 7.0; 3.0 3.0]
+    @test agg1.VA.data == va.data
+    @test agg1.X.data == m.X.data
     @test agg1.L === nothing  # 2x4 non-square
 
     agg2 = IO.aggregate(m, :CountryCode; dims = 2)
     @test agg2.env === nothing
     @test size(agg2.T.data, 2) == 2
+    @test agg2.VA.data ≈ [5.0 5.0; 2.0 4.0]
+    @test agg2.L === nothing  # 4x2 non-square
+
+    # Chaining dims=1 and dims=2 on the same grouping yields a valid square MRIO with lazy L
+    agg_sq = IO.aggregate(agg2, :CountryCode; dims = 1)
+    @test size(agg_sq.T.data) == (2, 2)
+    @test agg_sq.X.data ≈ [sum(m.X.data[1:2]), sum(m.X.data[3:4])]
+    @test agg_sq.A.data ≈ agg_sq.T.data ./ agg_sq.X.data'
+    @test agg_sq.L isa IO.LeontiefFactorization
+    @test agg_sq.L.factorization_cache[] === nothing
+    @test solve_leontief(agg_sq.L, [1.0, 2.0]) ≈ (I - agg_sq.A.data) \ [1.0, 2.0]
+end
+
+@testset "MRIO Aggregation via Assembly Module (zero-output rule and removed agg_func)" begin
+    sector_indices = DataFrame(
+        CountryCode = ["USA", "USA", "CHN", "CHN"],
+        Sector = ["Primary", "Secondary", "Primary", "Secondary"],
+    )
+    # CHN Secondary (col 4) has zero total output; CHN Primary (col 3) is active.
+    z_data = [
+        10.0 2.0 3.0 5.0;
+        1.0 15.0 2.0 6.0;
+        4.0 1.0 12.0 7.0;
+        0.0 0.0 0.0 0.0
+    ]
+    y_data = [
+        5.0 1.0;
+        2.0 8.0;
+        1.0 3.0;
+        0.0 0.0
+    ]
+    va_data = [
+        2.0 3.0 1.0 0.0;
+        1.0 1.0 2.0 0.0
+    ]
+    f_data = [
+        1.0 2.0 3.0 9.0;
+        5.0 6.0 7.0 11.0
+    ]
+    z = IO.MatrixEntry(z_data, sector_indices, sector_indices)
+    y = IO.MatrixEntry(y_data, DataFrame(CountryCode = ["USA", "CHN"]), sector_indices)
+    va = IO.MatrixEntry(va_data, sector_indices, DataFrame(Category = ["Compensation", "Taxes"]))
+    f = IO.MatrixEntry(f_data, sector_indices, DataFrame(Stressor = ["CO2", "Water"], Source = ["Fossil", "Fresh"]))
+
+    m = @test_logs (:warn, r"1 of 4 sectors have zero total output") assemble_mrio(; Z = z, Y = y, VA = va, F = f)
+
+    # Zero-output column 4 propagates through dims=1 aggregation -> A and env.A col 4 are 0 with one warning
+    agg_zero = @test_logs (:warn, r"1 of 4 sectors have zero total output") IO.aggregate(m, :CountryCode; dims = 1)
+    @test agg_zero.L === nothing
+    @test agg_zero.X.data == m.X.data
+    @test agg_zero.A.data[:, 4] == [0.0, 0.0]
+    @test agg_zero.env.A.data[:, 4] == [0.0, 0.0]
+    @test agg_zero.A.data[:, 1:3] ≈ agg_zero.T.data[:, 1:3] ./ m.X.data[1:3]'
+    @test agg_zero.env.A.data[:, 1:3] ≈ agg_zero.env.F.data[:, 1:3] ./ m.X.data[1:3]'
+
+    # agg_func keyword is removed from aggregate(::MRIO, ...), while GroupedMatrixEntry still accepts arbitrary functions
+    @test_throws MethodError IO.aggregate(m, :CountryCode; dims = 1, agg_func = sum)
+    gm = IO.groupby(z, :CountryCode; dims = 1)
+    @test size(IO.aggregate(gm, maximum).data) == (2, 4)
 end

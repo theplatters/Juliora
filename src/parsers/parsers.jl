@@ -33,9 +33,9 @@ using Mmap
 using Parsers
 using XLSX
 using JLD2
-import ..Juliora: MRIO, MatrixEntry, SeriesEntry, EnvironmentalExtension, LeontiefFactorization, _compute_coefficients!
+import ..Juliora: MRIO, MatrixEntry, SeriesEntry, EnvironmentalExtension, LeontiefFactorization, assemble_mrio!
 
-export ParserError, ParserWarning, GloriaSource, entry_bytes, readme_path, parse_gloria_sut, save_gloria_cache, load_gloria_cache, is_gloria_cache_path, is_gloria_zip_path, _construct_IO
+export ParserError, ParserWarning, GloriaSource, entry_bytes, readme_path, parse_gloria_sut, sut_to_iot!, save_gloria_cache, load_gloria_cache, is_gloria_cache_path, is_gloria_zip_path
 
 # Custom Exceptions
 struct ParserError <: Exception
@@ -51,7 +51,8 @@ const N_REGIONS = 164
 const N_SECTORS = 120
 
 const GLORIA_CACHE_SCHEMA = "Juliora.GLORIA.MRIO"
-const GLORIA_CACHE_VERSION = 1 # Bump when the serialized layout or required fields change.
+const GLORIA_CACHE_VERSION = 2 # Bump when the serialized layout or required fields change.
+const _GLORIA_CACHE_FIELDS = ("A", "T", "VA", "FD", "X", "env")
 
 is_gloria_cache_path(path::String) = endswith(lowercase(path), ".jld2") || endswith(lowercase(path), ".jdl2")
 is_gloria_zip_path(path::String) = endswith(lowercase(path), ".zip")
@@ -66,10 +67,11 @@ end
 """
     save_gloria_cache(path::String, mrio::MRIO)
 
-Save the complete `MRIO` to a versioned JLD2 cache, including labels,
-environmental data, and its Leontief factorization. Creates parent
-directories and writes atomically. `.jdl2` is accepted as an alias for
-`.jld2`; returns the supplied path.
+Save the `MRIO` to a versioned JLD2 cache, including labels and environmental
+data. The Leontief factorization `L` is never stored; it is reconstructed lazily
+and factored on first use after loading. Creates parent directories and writes
+atomically. `.jdl2` is accepted as an alias for `.jld2`; returns the supplied
+path.
 """
 function save_gloria_cache(path::String, mrio::MRIO)
     _check_cache_path(path)
@@ -83,7 +85,12 @@ function save_gloria_cache(path::String, mrio::MRIO)
         jldopen(temporary_path, "w") do file
             file["schema"] = GLORIA_CACHE_SCHEMA
             file["schema_version"] = GLORIA_CACHE_VERSION
-            file["mrio"] = mrio
+            file["A"] = mrio.A
+            file["T"] = mrio.T
+            file["VA"] = mrio.VA
+            file["FD"] = mrio.FD
+            file["X"] = mrio.X
+            file["env"] = mrio.env
         end
         Base.mv(temporary_path, target; force = true)
     catch err
@@ -98,9 +105,11 @@ save_gloria_cache(mrio::MRIO, path::String) = save_gloria_cache(path, mrio)
 """
     load_gloria_cache(path::String)::MRIO
 
-Load and validate a complete MRIO from a versioned `.jld2` cache. The
-`.jdl2` spelling is also accepted. Missing, malformed, incompatible, and
-non-MRIO files produce descriptive errors.
+Load and validate an MRIO from a versioned `.jld2` cache (schema version 2).
+The `.jdl2` spelling is also accepted. The Leontief factorization `L` is
+reconstructed lazily for square systems and factored on first use. Missing,
+malformed, stale/version-1, incompatible, and invalid files produce descriptive
+errors.
 """
 function load_gloria_cache(path::String)::MRIO
     _check_cache_path(path)
@@ -112,12 +121,23 @@ function load_gloria_cache(path::String)::MRIO
         throw(ErrorException("Malformed GLORIA cache $path: $(sprint(showerror, err))"))
     end
     try
-        haskey(file, "schema") && haskey(file, "schema_version") && haskey(file, "mrio") ||
+        haskey(file, "schema") && haskey(file, "schema_version") ||
             throw(ArgumentError("GLORIA cache has the wrong schema (missing required fields): $path"))
-        file["schema"] == GLORIA_CACHE_SCHEMA && file["schema_version"] == GLORIA_CACHE_VERSION ||
-            throw(ArgumentError("Unsupported GLORIA cache schema or version in $path"))
-        mrio = try
-            file["mrio"]
+        file["schema"] == GLORIA_CACHE_SCHEMA ||
+            throw(ArgumentError("Unsupported GLORIA cache schema in $path"))
+        version = file["schema_version"]
+        version == GLORIA_CACHE_VERSION ||
+            throw(
+            ArgumentError(
+                "GLORIA cache at $path has version $version (expected $GLORIA_CACHE_VERSION) " *
+                    "and appears stale or incompatible (written by another Juliora version); " *
+                    "re-parse with Gloria and overwrite the cache"
+            )
+        )
+        all(k -> haskey(file, k), _GLORIA_CACHE_FIELDS) ||
+            throw(ArgumentError("GLORIA cache has the wrong schema (missing required fields): $path"))
+        A, T, VA, FD, X, env = try
+            (file["A"], file["T"], file["VA"], file["FD"], file["X"], file["env"])
         catch err
             throw(
                 ErrorException(
@@ -126,9 +146,12 @@ function load_gloria_cache(path::String)::MRIO
                 )
             )
         end
-        mrio isa MRIO ||
-            throw(ArgumentError("GLORIA cache contains $(typeof(mrio)), not an MRIO: $path"))
-        return mrio
+        A isa MatrixEntry && T isa MatrixEntry && VA isa MatrixEntry &&
+            FD isa MatrixEntry && X isa SeriesEntry &&
+            (env === nothing || env isa EnvironmentalExtension) ||
+            throw(ArgumentError("GLORIA cache contains invalid field types: $path"))
+        L = size(A.data, 1) == size(A.data, 2) ? LeontiefFactorization(A) : nothing
+        return MRIO(A, T, VA, FD, L, X, env)
     finally
         close(file)
     end
@@ -969,105 +992,59 @@ function _require_nonblank_labels(labels::Vector{String}, sheet::String, what::S
 end
 
 
-function _inverse_or_zero(v)
-    return map(x -> x == 0.0 ? 0.0 : 1.0 / x, v)
-end
-
-_count_negatives(m::Diagonal) = count(<(0), m.diag)
-_count_negatives(m) = count(<(0), m)
-
-function _warn_degenerate_io(g::AbstractVector, q::AbstractVector, mats...)
-    g_zero = findall(iszero, g)
-    q_zero = findall(iszero, q)
-    n_negative = sum(_count_negatives(m) for m in mats; init = 0)
-    isempty(g_zero) && isempty(q_zero) && n_negative == 0 && return nothing
-    g_show = g_zero[1:min(end, 10)]
-    q_show = q_zero[1:min(end, 10)]
-    @warn "ParserWarning: degenerate IO inputs detected" n_zero_row_sums = length(g_zero) zero_row_sum_indices = g_show n_zero_output_sums = length(q_zero) zero_output_sum_indices = q_show n_negative_values = n_negative
-    return nothing
-end
-
-_supply_row_sums(V::Diagonal) = V.diag
-_supply_row_sums(V) = vec(sum(V, dims = 2))
-
-_supply_transform(::Diagonal, g) = Diagonal(map(x -> x == 0.0 ? 0.0 : 1.0, g))
-_supply_transform(V, g) = _inverse_or_zero(g) .* V
-
-function _calculate_io_matrices(V, U, Y, VA, Q_SUT::Matrix{Float64})
-    g = _supply_row_sums(V)
-    T_matrix = _supply_transform(V, g)
-
-    Z_mat = U * T_matrix
-    q = vec(sum(U, dims = 2) + sum(Y, dims = 2))
-    A_mat = Z_mat .* _inverse_or_zero(q)'
-    VA_mat = VA * T_matrix
-    Q_mat = Q_SUT * T_matrix
-
-    _warn_degenerate_io(g, q, V, U, Y, VA, Q_SUT)
-
-    return (Z = Z_mat, A = A_mat, FD = Y, VA = VA_mat, Q = Q_mat, output = q)
-end
-
-function _find_empty_country_indices(Z_mat, n_regions::Int, n_sectors::Int)::Vector{Int}
-    row_sums = vec(sum(Z_mat, dims = 2))
-    col_sums = vec(sum(Z_mat, dims = 1))
-    empty_country_indices = Int[]
-
-    for i in 1:n_regions
-        r_start = (i - 1) * n_sectors + 1
-        r_end = i * n_sectors
-
-        is_empty_row = all(row_sums[r_start:r_end] .== 0.0)
-        is_empty_col = all(col_sums[r_start:r_end] .== 0.0)
-
-        if is_empty_row && is_empty_col
-            push!(empty_country_indices, i)
+function _is_empty_region(
+        g::AbstractVector{<:Real},
+        U::Matrix{Float64},
+        r_start::Int,
+        r_end::Int,
+    )::Bool
+    @inbounds for k in r_start:r_end
+        g[k] != 0.0 && return false
+    end
+    n = size(U, 1)
+    @inbounds for j in r_start:r_end
+        for i in 1:n
+            U[i, j] != 0.0 && return false
         end
     end
-
-    return empty_country_indices
+    @inbounds for j in 1:n
+        for i in r_start:r_end
+            U[i, j] != 0.0 && return false
+        end
+    end
+    return true
 end
 
-function _build_keep_masks(
-        empty_country_indices::Vector{Int},
+function _find_empty_regions(
+        g::AbstractVector{<:Real},
+        U::Matrix{Float64},
         n_regions::Int,
         n_sectors::Int,
-        n_fd::Int,
-        n_va::Int
-    )
-    keep_country_mask = fill(true, n_regions)
-    keep_sector_mask = fill(true, n_regions * n_sectors)
-    keep_fd_mask = fill(true, n_regions * n_fd)
-    keep_va_mask = fill(true, n_regions * n_va)
-
-    keep_country_mask[empty_country_indices] .= false
-
-    for idx in empty_country_indices
-        sector_start = (idx - 1) * n_sectors + 1
-        sector_end = idx * n_sectors
-        keep_sector_mask[sector_start:sector_end] .= false
-
-        fd_start = (idx - 1) * n_fd + 1
-        fd_end = idx * n_fd
-        keep_fd_mask[fd_start:fd_end] .= false
-
-        va_start = (idx - 1) * n_va + 1
-        va_end = idx * n_va
-        keep_va_mask[va_start:va_end] .= false
+    )::Vector{Int}
+    empty_regions = Int[]
+    for r in 1:n_regions
+        r_start = (r - 1) * n_sectors + 1
+        r_end = r * n_sectors
+        if _is_empty_region(g, U, r_start, r_end)
+            push!(empty_regions, r)
+        end
     end
-
-    return (country = keep_country_mask, sector = keep_sector_mask, fd = keep_fd_mask, va = keep_va_mask)
+    return empty_regions
 end
 
-function _apply_empty_country_filter(matrices, masks)
-    return (
-        Z = matrices.Z[masks.sector, masks.sector],
-        A = matrices.A[masks.sector, masks.sector],
-        FD = matrices.FD[masks.sector, masks.fd],
-        VA = matrices.VA[masks.va, masks.sector],
-        Q = matrices.Q[:, masks.sector],
-        output = matrices.output[masks.sector],
-    )
+function _keep_indices(keep_country::Vector{Bool}, block_size::Int)::Vector{Int}
+    n_kept = count(keep_country)
+    indices = Vector{Int}(undef, n_kept * block_size)
+    pos = 0
+    @inbounds for (r, keep) in enumerate(keep_country)
+        keep || continue
+        base = (r - 1) * block_size
+        for k in 1:block_size
+            pos += 1
+            indices[pos] = base + k
+        end
+    end
+    return indices
 end
 
 function _build_sector_indices(regions_clean, sectors::Vector)::DataFrame
@@ -1106,67 +1083,131 @@ function _build_category_indices(regions_clean, categories::Vector)::DataFrame
     return DataFrame(CountryCode = country_codes, Category = category_names)
 end
 
-function _build_mrio_entries(matrices, t_row_indices::DataFrame, fd_col_indices::DataFrame, va_row_indices::DataFrame, sat_df::DataFrame)
-    @info "Constructing Matrix Entries"
-    T_entry = MatrixEntry(matrices.Z, t_row_indices, t_row_indices)
-    A_entry = MatrixEntry(matrices.A, t_row_indices, t_row_indices)
-    FD_entry = MatrixEntry(matrices.FD, fd_col_indices, t_row_indices)
-    VA_entry = MatrixEntry(matrices.VA, t_row_indices, va_row_indices)
-    X_entry = SeriesEntry(matrices.output, t_row_indices)
+"""
+    sut_to_iot!(g, Z, Y, VA, Q, regions, sectors, va_cats, fd_cats, sat_df)
 
-    @info "Calculating Leontief"
-    L_entry = LeontiefFactorization(A_entry)
+Convert GLORIA Supply-Use tables with strictly diagonal supply (`g = diag(S)`)
+and use matrix already stored in the `Z` buffer into labelled input-output
+tables `(Z, Y, VA, F)` ready for [`assemble_mrio!`](@ref).
 
-    F_entry = MatrixEntry(matrices.Q, t_row_indices, sat_df)
-    env_a_data = Matrix{Float64}(undef, size(matrices.Q))
-    _compute_coefficients!(env_a_data, matrices.Q, matrices.output)
-    A_env = MatrixEntry(env_a_data, t_row_indices, sat_df)
-    env_entry = EnvironmentalExtension(F_entry, A_env)
-
-    return (A = A_entry, T = T_entry, VA = VA_entry, FD = FD_entry, L = L_entry, X = X_entry, env = env_entry)
-end
-
-function _filter_empty_countries(matrices, n_regions::Int, n_sectors::Int, n_fd::Int, n_va::Int)
-    empty_country_indices = _find_empty_country_indices(matrices.Z, n_regions, n_sectors)
-    masks = _build_keep_masks(empty_country_indices, n_regions, n_sectors, n_fd, n_va)
-    matrices_clean = _apply_empty_country_filter(matrices, masks)
-    return (matrices_clean, masks.country)
-end
-
-function _build_mrio_from_clean(
-        matrices_clean,
-        regions_clean,
+1. Validates `g` (length matches `length(regions) * length(sectors)` and all
+   entries are non-negative) and the dimensions of `Z`, `Y`, `VA`, and `Q`.
+2. Drops empty countries: a region is empty when `g == 0` for all its
+   industries and all its rows and columns in `Z` (`U`) are zero.
+3. Zeroes the `Z`, `VA`, and `Q` columns of zero-supply industries in non-empty
+   regions (`g_k == 0`) in place, emitting a single `@warn` with the count.
+"""
+function sut_to_iot!(
+        g::AbstractVector{<:Real},
+        Z::Matrix{Float64},
+        Y::Matrix{Float64},
+        VA::Matrix{Float64},
+        Q::Matrix{Float64},
+        regions::Vector,
         sectors::Vector,
         va_cats::Vector,
         fd_cats::Vector,
         sat_df::DataFrame,
     )
+    n_regions = length(regions)
+    n_sectors = length(sectors)
+    n_ind = n_regions * n_sectors
+    n_fd = length(fd_cats)
+    n_va = length(va_cats)
+
+    length(g) == n_ind || throw(
+        DimensionMismatch(
+            "supply vector g has length $(length(g)), expected $n_ind ($n_regions regions x $n_sectors sectors)"
+        )
+    )
+    size(Z) == (n_ind, n_ind) || throw(
+        DimensionMismatch("U/Z has size $(size(Z)), expected ($n_ind, $n_ind)")
+    )
+    size(Y) == (n_ind, n_regions * n_fd) || throw(
+        DimensionMismatch("Y has size $(size(Y)), expected ($n_ind, $(n_regions * n_fd))")
+    )
+    size(VA) == (n_regions * n_va, n_ind) || throw(
+        DimensionMismatch("VA has size $(size(VA)), expected ($(n_regions * n_va), $n_ind)")
+    )
+    size(Q) == (nrow(sat_df), n_ind) || throw(
+        DimensionMismatch("Q has size $(size(Q)), expected ($(nrow(sat_df)), $n_ind)")
+    )
+
+    n_negative = count(<(0), g)
+    n_negative == 0 || throw(
+        ArgumentError(
+            "supply vector g contains $n_negative negative entries; supply totals must be non-negative"
+        )
+    )
+
+    empty_regions = _find_empty_regions(g, Z, n_regions, n_sectors)
+    if isempty(empty_regions)
+        Z_clean = Z
+        Y_clean = Y
+        VA_clean = VA
+        Q_clean = Q
+        g_clean = g
+        regions_clean = regions
+    else
+        keep_country = fill(true, n_regions)
+        keep_country[empty_regions] .= false
+        keep_ind = _keep_indices(keep_country, n_sectors)
+        keep_fd = _keep_indices(keep_country, n_fd)
+        keep_va = _keep_indices(keep_country, n_va)
+
+        Z_clean = Z[keep_ind, keep_ind]
+        Y_clean = Y[keep_ind, keep_fd]
+        VA_clean = VA[keep_va, keep_ind]
+        Q_clean = Q[:, keep_ind]
+        g_clean = g[keep_ind]
+        regions_clean = regions[keep_country]
+    end
+
+    n_zero_supply = 0
+    n_clean = length(g_clean)
+    @inbounds for k in 1:n_clean
+        if g_clean[k] == 0.0
+            n_zero_supply += 1
+            for i in 1:size(Z_clean, 1)
+                Z_clean[i, k] = 0.0
+            end
+            for i in 1:size(VA_clean, 1)
+                VA_clean[i, k] = 0.0
+            end
+            for i in 1:size(Q_clean, 1)
+                Q_clean[i, k] = 0.0
+            end
+        end
+    end
+    if n_zero_supply > 0
+        @warn "GLORIA SUT->IOT: $n_zero_supply of $n_clean industries in non-empty regions have zero supply; zeroing their Z, VA, and F columns" n_zero_supply = n_zero_supply n_industries = n_clean
+    end
+
     t_row_indices = _build_sector_indices(regions_clean, sectors)
     fd_col_indices = _build_category_indices(regions_clean, fd_cats)
     va_row_indices = _build_category_indices(regions_clean, va_cats)
 
-    entries = _build_mrio_entries(matrices_clean, t_row_indices, fd_col_indices, va_row_indices, sat_df)
+    Z_entry = MatrixEntry(Z_clean, t_row_indices, t_row_indices)
+    Y_entry = MatrixEntry(Y_clean, fd_col_indices, t_row_indices)
+    VA_entry = MatrixEntry(VA_clean, t_row_indices, va_row_indices)
+    F_entry = MatrixEntry(Q_clean, t_row_indices, sat_df)
 
-    return MRIO(entries.A, entries.T, entries.VA, entries.FD, entries.L, entries.X, entries.env)
+    return (Z = Z_entry, Y = Y_entry, VA = VA_entry, F = F_entry)
 end
 
-function _construct_IO(
-        V, U, Y, VA,
+function sut_to_iot!(
+        S::Diagonal{<:Real},
+        Z::Matrix{Float64},
+        Y::Matrix{Float64},
+        VA::Matrix{Float64},
+        Q::Matrix{Float64},
         regions::Vector,
         sectors::Vector,
         va_cats::Vector,
         fd_cats::Vector,
-        Q_SUT::Matrix{Float64},
-        sat_df::DataFrame
+        sat_df::DataFrame,
     )
-    matrices = _calculate_io_matrices(V, U, Y, VA, Q_SUT)
-    matrices_clean, keep_country = _filter_empty_countries(
-        matrices, length(regions), length(sectors), length(fd_cats), length(va_cats)
-    )
-    large = size(matrices.Z, 1) > 1000
-    matrices = nothing
-    large && GC.gc()
-    return _build_mrio_from_clean(matrices_clean, regions[keep_country], sectors, va_cats, fd_cats, sat_df)
+    return sut_to_iot!(S.diag, Z, Y, VA, Q, regions, sectors, va_cats, fd_cats, sat_df)
 end
 
 
@@ -1240,20 +1281,17 @@ function parse_gloria(
         throw(ParserError("Satellites sheet lists $(nrow(sat_df)) indicators but the satellite table has $(size(Q_SUT, 1)) rows"))
 
     @info "Constructing MRIO"
-    matrices = _calculate_io_matrices(S, U, Y, VA, Q_SUT)
+    g = S.diag
     S = nothing
+    large = size(U, 1) > 1000
+    iot = sut_to_iot!(g, U, Y, VA, Q_SUT, regions, sectors, va_cats, fd_cats, sat_df)
+    g = nothing
     U = nothing
     Y = nothing
     VA = nothing
     Q_SUT = nothing
-    large = size(matrices.Z, 1) > 1000
     large && GC.gc()
-    matrices_clean, keep_country = _filter_empty_countries(
-        matrices, length(regions), length(sectors), length(fd_cats), length(va_cats)
-    )
-    matrices = nothing
-    large && GC.gc()
-    return _build_mrio_from_clean(matrices_clean, regions[keep_country], sectors, va_cats, fd_cats, sat_df)
+    return assemble_mrio!(; Z = iot.Z, Y = iot.Y, VA = iot.VA, F = iot.F)
 end
 
 end # Module End
