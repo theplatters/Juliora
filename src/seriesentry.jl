@@ -95,8 +95,9 @@ struct GroupedSeriesEntry
 end
 
 function groupby(s::SeriesEntry, cols)
-    grouped = DataFrames.groupby(s.col_indices, cols)
-    return GroupedSeriesEntry(s, grouped, cols)
+    norm_cols = _r_symbols(cols)
+    grouped = DataFrames.groupby(s.col_indices, norm_cols)
+    return GroupedSeriesEntry(s, grouped, norm_cols)
 end
 
 function aggregate(gs::GroupedSeriesEntry, func::Function = sum)

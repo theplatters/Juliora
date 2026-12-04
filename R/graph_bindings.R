@@ -38,29 +38,27 @@ ensure_graphs_loaded <- function() {
 #'
 #' The value is passed as a call argument (never interpolated into Julia
 #' source), so arbitrary user strings are safe. Julia Symbols transfer as R
-#' name objects; pass them to `juliaCall` directly or through
+#' name objects; pass them to `jl_call` directly or through
 #' `do.call(..., quote = TRUE)`.
 #'
 #' @param value A single character string.
 #' @return A Julia Symbol for `Symbol(value)`.
 #' @noRd
 graph_symbol <- function(value) {
-  JuliaConnectoR::juliaCall("Base.Symbol", value)
+  jl_call("Juliora._r_symbols", value, .wrap = FALSE)
 }
 
 #' Convert a character vector to a Julia Vector\{Symbol\}
 #'
-#' The values are passed as call arguments (never interpolated into Julia
-#' source), so arbitrary user strings are safe.
+#' The values are passed as call arguments in a single call to
+#' `Juliora._r_symbols` (never interpolated into Julia source), so arbitrary
+#' user strings are safe and require only one bridge round trip.
 #'
 #' @param values A character vector of names.
 #' @return A Julia proxy for `Vector{Symbol}` of `Symbol.(values)`.
 #' @noRd
 graph_symbols <- function(values) {
-  JuliaConnectoR::juliaCall(
-    "Vector{Symbol}",
-    lapply(values, function(v) JuliaConnectoR::juliaCall("Base.Symbol", v))
-  )
+  jl_call("Juliora._r_symbols", as.list(values), .wrap = FALSE)
 }
 
 #' Build the Julia keyword arguments selecting matrix and graph filter
@@ -271,7 +269,7 @@ graph_check_match <- function(value) {
 #' @noRd
 graph_as_dataframe <- function(res) {
   df <- as.data.frame(res)
-  names(df) <- JuliaConnectoR::juliaCall("names", res)
+  names(df) <- jl_call("names", res, .wrap = FALSE)
   df[] <- lapply(df, function(col) {
     attr(col, "JLDIM") <- NULL
     attr(col, "JLTYPE") <- NULL
@@ -352,20 +350,13 @@ mrio_graph <- function(x, nodes = NULL, source = NULL, weights = NULL, direction
 
   filter_kwargs <- graph_filter_kwargs(source, weights, direction, threshold, min_share, self_loops)
 
-  res <- tryCatch({
-    # quote = TRUE keeps the Julia Symbol keyword arguments (R name objects)
-    # from being evaluated as variables by do.call
-    if (matrix_input) {
-      nodes_jl <- JuliaConnectoR::juliaCall("Juliora.safe_dataframe", nodes)
-      do.call(JuliaConnectoR::juliaCall, c(list("Juliora.mrio_graph", x, nodes_jl), filter_kwargs), quote = TRUE)
-    } else {
-      do.call(JuliaConnectoR::juliaCall, c(list("Juliora.mrio_graph", unwrap_julia_object(x)), filter_kwargs), quote = TRUE)
-    }
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  # quote = TRUE keeps the Julia Symbol keyword arguments (R name objects)
+  # from being evaluated as variables by do.call
+  if (matrix_input) {
+    nodes_jl <- jl_call("Juliora.safe_dataframe", nodes, .wrap = FALSE)
+    return(do.call(jl_call, c(list("Juliora.mrio_graph", x, nodes_jl), filter_kwargs), quote = TRUE))
+  }
+  do.call(jl_call, c(list("Juliora.mrio_graph", x), filter_kwargs), quote = TRUE)
 }
 
 #' Summarize an MRIO graph
@@ -393,13 +384,7 @@ graph_summary <- function(g) {
 
   ensure_graphs_loaded()
 
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.graph_summary", unwrap_julia_object(g))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  graph_as_dataframe(res)
+  graph_as_dataframe(jl_call("Juliora.graph_summary", g, .wrap = FALSE))
 }
 
 #' Detect communities in an MRIO network
@@ -477,7 +462,7 @@ communities <- function(x, algorithm = "louvain", resolution = 1, nruns = 1, see
 
   ensure_graphs_loaded()
 
-  call_args <- list("Juliora.communities", unwrap_julia_object(x))
+  call_args <- list("Juliora.communities", x)
   if (!graph_input) {
     call_args <- c(call_args, graph_filter_kwargs(source, weights, direction, threshold, min_share, self_loops))
   }
@@ -493,13 +478,7 @@ communities <- function(x, algorithm = "louvain", resolution = 1, nruns = 1, see
     call_args$ncommunities <- ncommunities
   }
 
-  res <- tryCatch({
-    do.call(JuliaConnectoR::juliaCall, call_args, quote = TRUE)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  do.call(jl_call, call_args, quote = TRUE)
 }
 
 #' Node-to-community mapping of a community partition
@@ -525,13 +504,7 @@ community_table <- function(result) {
 
   ensure_graphs_loaded()
 
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.community_table", unwrap_julia_object(result))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  graph_as_dataframe(res)
+  graph_as_dataframe(jl_call("Juliora.community_table", result, .wrap = FALSE))
 }
 
 #' Summarize a community partition
@@ -558,13 +531,7 @@ community_summary <- function(result) {
 
   ensure_graphs_loaded()
 
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.community_summary", unwrap_julia_object(result))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  graph_as_dataframe(res)
+  graph_as_dataframe(jl_call("Juliora.community_summary", result, .wrap = FALSE))
 }
 
 #' PageRank scores over an MRIO network
@@ -627,7 +594,7 @@ pagerank_scores <- function(x, source = NULL, weights = NULL, direction = "direc
 
   ensure_graphs_loaded()
 
-  call_args <- list("Juliora.pagerank_scores", unwrap_julia_object(x))
+  call_args <- list("Juliora.pagerank_scores", x)
   if (!graph_input) {
     call_args <- c(call_args, graph_filter_kwargs(source, weights, direction, threshold, min_share, self_loops))
   }
@@ -638,13 +605,7 @@ pagerank_scores <- function(x, source = NULL, weights = NULL, direction = "direc
     max_iter = max_iter
   ))
 
-  res <- tryCatch({
-    do.call(JuliaConnectoR::juliaCall, call_args, quote = TRUE)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  do.call(jl_call, call_args, quote = TRUE)
 }
 
 #' Structural node similarity over an MRIO network
@@ -725,7 +686,7 @@ node_similarity <- function(x, source = NULL, weights = NULL, direction = "direc
 
   ensure_graphs_loaded()
 
-  call_args <- list("Juliora.node_similarity", unwrap_julia_object(x))
+  call_args <- list("Juliora.node_similarity", x)
   if (!graph_input) {
     call_args <- c(call_args, graph_filter_kwargs(source, weights, direction, threshold, min_share, self_loops))
   }
@@ -741,13 +702,7 @@ node_similarity <- function(x, source = NULL, weights = NULL, direction = "direc
     call_args$sources <- sources
   }
 
-  res <- tryCatch({
-    do.call(JuliaConnectoR::juliaCall, call_args, quote = TRUE)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  do.call(jl_call, call_args, quote = TRUE)
 }
 
 #' Symmetric kNN similarity graph over an MRIO network
@@ -830,7 +785,7 @@ similarity_graph <- function(x, source = NULL, weights = NULL, direction = "dire
 
   ensure_graphs_loaded()
 
-  call_args <- list("Juliora.similarity_graph", unwrap_julia_object(x))
+  call_args <- list("Juliora.similarity_graph", x)
   if (!graph_input) {
     call_args <- c(call_args, graph_filter_kwargs(source, weights, direction, threshold, min_share, self_loops))
   }
@@ -847,13 +802,7 @@ similarity_graph <- function(x, source = NULL, weights = NULL, direction = "dire
     call_args$sources <- sources
   }
 
-  res <- tryCatch({
-    do.call(JuliaConnectoR::juliaCall, call_args, quote = TRUE)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  do.call(jl_call, call_args, quote = TRUE)
 }
 
 #' Compare two MRIO networks
@@ -899,20 +848,15 @@ compare_networks <- function(g1, g2, match = "keys", pagerank = FALSE, damping =
 
   match_jl <- if (identical(match, "keys")) graph_symbol(match) else graph_symbols(match)
 
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall(
-      "Juliora.compare_networks",
-      unwrap_julia_object(g1),
-      unwrap_julia_object(g2),
-      match = match_jl,
-      pagerank = pagerank,
-      damping = damping
-    )
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  graph_as_dataframe(res)
+  graph_as_dataframe(jl_call(
+    "Juliora.compare_networks",
+    g1,
+    g2,
+    match = match_jl,
+    pagerank = pagerank,
+    damping = damping,
+    .wrap = FALSE
+  ))
 }
 
 #' Compare two community partitions
@@ -960,22 +904,12 @@ compare_partitions <- function(c1, c2, match = "keys") {
 
   ensure_graphs_loaded()
 
-  call_args <- list(
-    "Juliora.compare_partitions",
-    if (c1_is_result) unwrap_julia_object(c1) else c1,
-    if (c2_is_result) unwrap_julia_object(c2) else c2
-  )
+  call_args <- list("Juliora.compare_partitions", c1, c2)
   if (!positional) {
     call_args$match <- if (identical(match, "keys")) graph_symbol(match) else graph_symbols(match)
   }
 
-  res <- tryCatch({
-    do.call(JuliaConnectoR::juliaCall, call_args, quote = TRUE)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  graph_as_dataframe(res)
+  graph_as_dataframe(do.call(jl_call, c(call_args, list(.wrap = FALSE)), quote = TRUE))
 }
 
 # --- S3 Constructors and Methods ---
@@ -985,7 +919,7 @@ compare_partitions <- function(c1, c2, match = "keys") {
 #' @param proxy A JuliaProxy to wrap.
 #' @return An MRIOGraph S3 object.
 new_mrio_graph <- function(proxy) {
-  nodes <- graph_as_dataframe(JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":nodes")))
+  nodes <- graph_as_dataframe(jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":nodes"), .wrap = FALSE))
 
   structure(
     list(
@@ -1024,11 +958,12 @@ print.MRIOGraph <- function(x, ...) {
 #' @param proxy A JuliaProxy to wrap.
 #' @return A CommunityResult S3 object.
 new_community_result <- function(proxy) {
-  membership <- JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":membership"))
-  modularity <- JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":modularity"))
-  algorithm <- JuliaConnectoR::juliaCall(
+  membership <- jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":membership"), .wrap = FALSE)
+  modularity <- jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":modularity"), .wrap = FALSE)
+  algorithm <- jl_call(
     "string",
-    JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":algorithm"))
+    jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":algorithm"), .wrap = FALSE),
+    .wrap = FALSE
   )
 
   structure(

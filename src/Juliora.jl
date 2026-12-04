@@ -39,6 +39,18 @@ end
 export safe_dataframe
 
 """
+    _r_symbols(x)
+
+Internal helper converting `String`/`AbstractVector{<:AbstractString}` (or
+`Symbol`/`AbstractVector{Symbol}`) arguments from R into Julia `Symbol` or
+`Vector{Symbol}` values on the Julia side, avoiding per-element `Symbol`
+round trips across `JuliaConnectoR`.
+"""
+_r_symbols(s::Symbol) = s
+_r_symbols(s::AbstractString) = Symbol(s)
+_r_symbols(v::AbstractVector) = Symbol[Symbol(x) for x in v]
+
+"""
     _partial_key_match(full_key::NamedTuple, partial_key::NamedTuple)
 
 Internal helper: true when every field of `partial_key` exists in `full_key`

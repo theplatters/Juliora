@@ -31,8 +31,8 @@ as.data.frame.MatrixEntry <- function(x, row.names = NULL, optional = FALSE, ...
 as.data.frame.SeriesEntry <- function(x, row.names = NULL, optional = FALSE, ..., value_name = "value") {
   df <- x$col_indices
   n_e <- nrow(df)
-  data_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", x$proxy, JuliaConnectoR::juliaEval(":data"))
-  data_vec <- JuliaConnectoR::juliaCall("Base.getindex", data_proxy, seq_len(n_e))
+  data_proxy <- jl_call("Base.getproperty", x, JuliaConnectoR::juliaEval(":data"), .wrap = FALSE)
+  data_vec <- jl_call("Base.getindex", data_proxy, seq_len(n_e), .wrap = FALSE)
   df[[value_name]] <- data_vec
   df
 }
@@ -176,12 +176,10 @@ select.MatrixEntry <- function(.data, ..., .dims = NULL) {
   
   if (.dims == 1) {
     new_row_indices <- dplyr::select(.data$row_indices, ...)
-    new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_row_indices", unwrap_julia_object(.data), new_row_indices)
-    return(wrap_julia_object(new_proxy))
+    return(jl_call("Juliora.update_row_indices", .data, new_row_indices))
   } else if (.dims == 2) {
     new_col_indices <- dplyr::select(.data$col_indices, ...)
-    new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_col_indices", unwrap_julia_object(.data), new_col_indices)
-    return(wrap_julia_object(new_proxy))
+    return(jl_call("Juliora.update_col_indices", .data, new_col_indices))
   } else {
     stop(".dims must be 1 or 2", call. = FALSE)
   }
@@ -199,8 +197,7 @@ select.MatrixEntry <- function(.data, ..., .dims = NULL) {
 #' @export
 select.SeriesEntry <- function(.data, ...) {
   new_col_indices <- dplyr::select(.data$col_indices, ...)
-  new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_col_indices", unwrap_julia_object(.data), new_col_indices)
-  return(wrap_julia_object(new_proxy))
+  jl_call("Juliora.update_col_indices", .data, new_col_indices)
 }
 
 #' Mutate MatrixEntry index metadata using dplyr syntax
@@ -227,12 +224,10 @@ mutate.MatrixEntry <- function(.data, ..., .dims = NULL) {
   
   if (.dims == 1) {
     new_row_indices <- dplyr::mutate(.data$row_indices, ...)
-    new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_row_indices", unwrap_julia_object(.data), new_row_indices)
-    return(wrap_julia_object(new_proxy))
+    return(jl_call("Juliora.update_row_indices", .data, new_row_indices))
   } else if (.dims == 2) {
     new_col_indices <- dplyr::mutate(.data$col_indices, ...)
-    new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_col_indices", unwrap_julia_object(.data), new_col_indices)
-    return(wrap_julia_object(new_proxy))
+    return(jl_call("Juliora.update_col_indices", .data, new_col_indices))
   } else {
     stop(".dims must be 1 or 2", call. = FALSE)
   }
@@ -250,8 +245,7 @@ mutate.MatrixEntry <- function(.data, ..., .dims = NULL) {
 #' @export
 mutate.SeriesEntry <- function(.data, ...) {
   new_col_indices <- dplyr::mutate(.data$col_indices, ...)
-  new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_col_indices", unwrap_julia_object(.data), new_col_indices)
-  return(wrap_julia_object(new_proxy))
+  jl_call("Juliora.update_col_indices", .data, new_col_indices)
 }
 
 #' Rename MatrixEntry index metadata using dplyr syntax
@@ -278,12 +272,10 @@ rename.MatrixEntry <- function(.data, ..., .dims = NULL) {
   
   if (.dims == 1) {
     new_row_indices <- dplyr::rename(.data$row_indices, ...)
-    new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_row_indices", unwrap_julia_object(.data), new_row_indices)
-    return(wrap_julia_object(new_proxy))
+    return(jl_call("Juliora.update_row_indices", .data, new_row_indices))
   } else if (.dims == 2) {
     new_col_indices <- dplyr::rename(.data$col_indices, ...)
-    new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_col_indices", unwrap_julia_object(.data), new_col_indices)
-    return(wrap_julia_object(new_proxy))
+    return(jl_call("Juliora.update_col_indices", .data, new_col_indices))
   } else {
     stop(".dims must be 1 or 2", call. = FALSE)
   }
@@ -301,8 +293,7 @@ rename.MatrixEntry <- function(.data, ..., .dims = NULL) {
 #' @export
 rename.SeriesEntry <- function(.data, ...) {
   new_col_indices <- dplyr::rename(.data$col_indices, ...)
-  new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_col_indices", unwrap_julia_object(.data), new_col_indices)
-  return(wrap_julia_object(new_proxy))
+  jl_call("Juliora.update_col_indices", .data, new_col_indices)
 }
 
 #' Relocate MatrixEntry index metadata using dplyr syntax
@@ -329,12 +320,10 @@ relocate.MatrixEntry <- function(.data, ..., .dims = NULL) {
   
   if (.dims == 1) {
     new_row_indices <- dplyr::relocate(.data$row_indices, ...)
-    new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_row_indices", unwrap_julia_object(.data), new_row_indices)
-    return(wrap_julia_object(new_proxy))
+    return(jl_call("Juliora.update_row_indices", .data, new_row_indices))
   } else if (.dims == 2) {
     new_col_indices <- dplyr::relocate(.data$col_indices, ...)
-    new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_col_indices", unwrap_julia_object(.data), new_col_indices)
-    return(wrap_julia_object(new_proxy))
+    return(jl_call("Juliora.update_col_indices", .data, new_col_indices))
   } else {
     stop(".dims must be 1 or 2", call. = FALSE)
   }
@@ -352,8 +341,7 @@ relocate.MatrixEntry <- function(.data, ..., .dims = NULL) {
 #' @export
 relocate.SeriesEntry <- function(.data, ...) {
   new_col_indices <- dplyr::relocate(.data$col_indices, ...)
-  new_proxy <- JuliaConnectoR::juliaCall("Juliora.update_col_indices", unwrap_julia_object(.data), new_col_indices)
-  return(wrap_julia_object(new_proxy))
+  jl_call("Juliora.update_col_indices", .data, new_col_indices)
 }
 
 #' Slice rows or columns of a MatrixEntry using dplyr syntax
