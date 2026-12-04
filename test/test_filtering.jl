@@ -238,3 +238,157 @@ end
 
     @test_throws BoundsError drop(lf, (G = "zzz",); dims = 1)
 end
+
+@testset "filter_sectors on MRIO" begin
+    # Two-country, two-sector fixture (4 sectors total)
+    sector_idx = DataFrame(
+        CountryCode = ["USA", "USA", "DEU", "DEU"],
+        Sector = ["Agriculture", "Manufacturing", "Agriculture", "Manufacturing"],
+    )
+    fd_idx = DataFrame(
+        CountryCode = ["USA", "DEU"],
+        Category = ["Households", "Households"],
+    )
+    va_idx = DataFrame(
+        Category = ["Compensation", "Taxes"],
+    )
+    stressor_idx = DataFrame(
+        Stressor = ["CO2", "Water"],
+        Unit = ["kt", "m3"],
+    )
+
+    Z_mat = [
+        10.0 4.0 2.0 1.0;
+        3.0 12.0 1.0 5.0;
+        1.0 2.0 8.0 3.0;
+        2.0 4.0 2.0 14.0
+    ]
+    FD_mat = [
+        20.0 3.0;
+        15.0 4.0;
+        2.0 18.0;
+        3.0 21.0
+    ]
+    VA_mat = [
+        15.0 10.0 12.0 14.0;
+        9.0 9.0 8.0 9.0
+    ]
+    F_mat = [
+        4.0 12.0 3.0 15.0;
+        20.0 8.0 16.0 6.0
+    ]
+
+    Z = IO.MatrixEntry(Z_mat, sector_idx, sector_idx)
+    FD = IO.MatrixEntry(FD_mat, fd_idx, sector_idx)
+    VA = IO.MatrixEntry(VA_mat, sector_idx, va_idx)
+    F = IO.MatrixEntry(F_mat, sector_idx, stressor_idx)
+    F_Y = IO.MatrixEntry([0.5 0.75; 1.5 2.0], fd_idx, stressor_idx)
+
+    mrio = assemble_mrio(; Z = Z, Y = FD, VA = VA, F = F, F_Y = F_Y)
+    mrio_no_env = MRIO(; Z = Z, Y = FD, VA = VA)
+
+    mask = [true, false, true, false]
+    sub_mask = filter_sectors(mrio, mask)
+    sub_bitmask = filter_sectors(mrio, BitVector(mask))
+    sub_pred = filter_sectors(r -> r.Sector == "Agriculture", mrio)
+
+    @test sub_mask isa IO.MRIO
+    @test sub_bitmask isa IO.MRIO
+    @test sub_pred isa IO.MRIO
+
+    # Every field sliced directly from parent (never re-derived)
+    @test sub_mask.A.data == mrio.A.data[mask, mask]
+    @test sub_mask.A.row_indices == mrio.A.row_indices[mask, :]
+    @test sub_mask.A.col_indices == mrio.A.col_indices[mask, :]
+
+    @test sub_mask.T.data == mrio.T.data[mask, mask]
+    @test sub_mask.T.row_indices == mrio.T.row_indices[mask, :]
+    @test sub_mask.T.col_indices == mrio.T.col_indices[mask, :]
+
+    @test sub_mask.FD.data == mrio.FD.data[mask, :]
+    @test sub_mask.FD.row_indices == mrio.FD.row_indices[mask, :]
+    @test sub_mask.FD.col_indices == mrio.FD.col_indices
+
+    @test sub_mask.VA.data == mrio.VA.data[:, mask]
+    @test sub_mask.VA.row_indices == mrio.VA.row_indices
+    @test sub_mask.VA.col_indices == mrio.VA.col_indices[mask, :]
+
+    @test sub_mask.X.data == mrio.X.data[mask]
+    @test sub_mask.X.col_indices == mrio.X.col_indices[mask, :]
+
+    # Closed sub-economy leakage identity: X_sub - (rowsum(Z_sub) + rowsum(Y_sub)) == sales to excluded sectors
+    gap = sub_mask.X.data .- (sum_rows(sub_mask.T) .+ sum_rows(sub_mask.FD))
+    excluded_sales = vec(sum(mrio.T.data[mask, .!mask]; dims = 2))
+    @test any(!iszero, gap)
+    @test gap ≈ excluded_sales
+
+    # L_sub is lazy until first use and solves (I - A_sub) x = y
+    @test sub_mask.L isa IO.LeontiefFactorization
+    @test getfield(sub_mask.L, :factorization_cache)[] === nothing
+    @test getfield(sub_mask.L, :inverse_cache)[] === nothing
+    y_test = [10.0, 25.0]
+    x_solved = solve_leontief(sub_mask.L, y_test)
+    @test (I - sub_mask.A.data) * x_solved ≈ y_test
+    @test sub_mask.L.data ≈ inv(I - sub_mask.A.data)
+
+    # env sliced when present, nothing passed through when absent
+    @test sub_mask.env isa IO.EnvironmentalExtension
+    @test sub_mask.env.F.data == mrio.env.F.data[:, mask]
+    @test sub_mask.env.F.row_indices == mrio.env.F.row_indices
+    @test sub_mask.env.F.col_indices == mrio.env.F.col_indices[mask, :]
+    @test sub_mask.env.A.data == mrio.env.A.data[:, mask]
+    @test sub_mask.env.A.row_indices == mrio.env.A.row_indices
+    @test sub_mask.env.A.col_indices == mrio.env.A.col_indices[mask, :]
+    @test sub_mask.env.F_Y === mrio.env.F_Y
+    @test sub_mask.env.F_Y.col_indices == sub_mask.FD.col_indices
+    @test sub_mask.env.F_Y.row_indices == sub_mask.env.F.row_indices
+
+    sub_no_env = filter_sectors(mrio_no_env, mask)
+    @test sub_no_env.env === nothing
+    @test sub_no_env.A.data == mrio_no_env.A.data[mask, mask]
+    @test sub_no_env.T.data == mrio_no_env.T.data[mask, mask]
+    @test sub_no_env.X.data == mrio_no_env.X.data[mask]
+
+    # Mask, BitVector mask, and predicate forms produce identical results
+    for other in (sub_bitmask, sub_pred)
+        @test other.A.data == sub_mask.A.data
+        @test other.A.row_indices == sub_mask.A.row_indices
+        @test other.A.col_indices == sub_mask.A.col_indices
+        @test other.T.data == sub_mask.T.data
+        @test other.FD.data == sub_mask.FD.data
+        @test other.FD.col_indices == sub_mask.FD.col_indices
+        @test other.VA.data == sub_mask.VA.data
+        @test other.VA.row_indices == sub_mask.VA.row_indices
+        @test other.X.data == sub_mask.X.data
+        @test other.X.col_indices == sub_mask.X.col_indices
+        @test other.env.F.data == sub_mask.env.F.data
+        @test other.env.A.data == sub_mask.env.A.data
+        @test solve_leontief(other.L, y_test) ≈ x_solved
+    end
+
+    # Single-sector selection stays 1x1 square
+    single = filter_sectors(r -> r.CountryCode == "USA" && r.Sector == "Agriculture", mrio)
+    @test size(single.T.data) == (1, 1)
+    @test size(single.A.data) == (1, 1)
+    @test size(single.FD.data) == (1, 2)
+    @test size(single.VA.data) == (2, 1)
+    @test length(single.X) == 1
+    @test size(single.env.F.data) == (2, 1)
+    @test single.env.F_Y === mrio.env.F_Y
+    @test solve_leontief(single.L, [10.0]) ≈ [10.0 / (1.0 - single.A.data[1, 1])]
+
+    # Error cases: non-square input, empty selection, wrong mask length
+    non_square_rows = aggregate(mrio, [:CountryCode]; dims = 1)
+    non_square_cols = aggregate(mrio, [:CountryCode]; dims = 2)
+    @test_throws ArgumentError filter_sectors(non_square_rows, [true, false])
+    @test_throws ArgumentError filter_sectors(r -> r.CountryCode == "USA", non_square_rows)
+    @test_throws ArgumentError filter_sectors(non_square_cols, [true, false, true, false])
+    @test_throws ArgumentError filter_sectors(r -> r.CountryCode == "USA", non_square_cols)
+
+    @test_throws ArgumentError filter_sectors(mrio, falses(4))
+    @test_throws ArgumentError filter_sectors(r -> r.CountryCode == "ZZZ", mrio)
+
+    @test_throws ArgumentError filter_sectors(mrio, [true, false])
+    @test_throws ArgumentError filter_sectors(mrio, trues(5))
+    @test_throws ArgumentError filter_sectors(mrio, Bool[])
+end
