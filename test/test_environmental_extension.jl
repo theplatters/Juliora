@@ -130,10 +130,10 @@ end
     @test all(primary_impacts.col_indices.Sector .== "Primary")
     
     # Combined filtering
-    co2_usa_primary = filter_matrix(
-        env_ext.F,
-        row -> row.Stressor == "CO2",
-        col -> col.CountryCode == "USA" && col.Sector == "Primary"
+    co2_usa_primary = filter(
+        col -> col.CountryCode == "USA" && col.Sector == "Primary",
+        filter(row -> row.Stressor == "CO2", env_ext.F; dims = 1);
+        dims = 2,
     )
     @test size(co2_usa_primary.data) == (1, 1)
     @test co2_usa_primary.row_indices.Stressor == ["CO2"]

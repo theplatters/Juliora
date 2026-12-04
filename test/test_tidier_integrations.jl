@@ -142,6 +142,41 @@ using LinearAlgebra
         me_slc = @slice_cols(me, 2:3)
         @test size(me_slc.data) == (3, 2)
         @test me_slc.col_indices.Sector == ["Man", "Ser"]
+
+        # Ordering is preserved by @slice_rows and @slice_cols
+        me_rev_r = @slice_rows(me, [3, 1])
+        @test me_rev_r.row_indices.Country == ["DEU", "USA"]
+        @test me_rev_r.data == [70.0 80.0 90.0; 10.0 20.0 30.0]
+
+        me_rev_c = @slice_cols(me, [3, 1])
+        @test me_rev_c.col_indices.Sector == ["Ser", "Agr"]
+        @test me_rev_c.data == [30.0 10.0; 60.0 40.0; 90.0 70.0]
+
+        se_rev = @slice_cols(se, [3, 1])
+        @test se_rev.col_indices.Sector == ["Ser", "Agr"]
+        @test se_rev.data == [3.5, 1.5]
+    end
+
+    @testset "_frame_positions adapter" begin
+        df = DataFrame(Country = ["USA", "CHN", "DEU"], Val = [1, 2, 3])
+        pos = Juliora._frame_positions(d -> d[[3, 1], :], df; sentinel = :__row_id__)
+        @test pos isa Vector{Int}
+        @test pos == [3, 1]
+        @test !("__row_id__" in names(df))
+
+        empty_pos = Juliora._frame_positions(d -> d[Int[], :], df; sentinel = :__col_id__)
+        @test empty_pos isa Vector{Int}
+        @test isempty(empty_pos)
+
+        bad_df = DataFrame(Country = ["USA", "CHN"], __row_id__ = [10, 20])
+        err = try
+            Juliora._frame_positions(identity, bad_df; sentinel = :__row_id__)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test occursin("__row_id__", err.msg)
     end
 end
 

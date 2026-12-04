@@ -24,20 +24,6 @@ function update_col_indices(m::LeontiefFactorization, new_col_indices)
     return _relabel_leontief(m, safe_dataframe(new_col_indices), m.row_indices)
 end
 
-"""
-    _check_sentinel_absent(df::DataFrame, name::String)
-
-Internal helper used by the Tidier macros: refuse to inject a bookkeeping
-`__row_id__`/`__col_id__` column when the user's index frame already
-contains one, instead of silently clobbering user data.
-"""
-function _check_sentinel_absent(df::DataFrame, name::String)
-    if name in names(df)
-        throw(ArgumentError("index frame already contains a column named \"$name\"; rename it before using the Tidier macros"))
-    end
-    return true
-end
-
 # 2D-style indexing for SeriesEntry to support column filtering and slicing uniformly
 function Base.getindex(m::SeriesEntry, ::Colon, idxs::AbstractVector{<:Integer})
     return m[idxs]
@@ -81,141 +67,99 @@ end
 
 # Macros using TidierData internally.
 #
-# Hygiene: the expanded block is escaped (as before) so that the entry
-# expression and the TidierData column expressions evaluate in caller scope,
-# but every helper is referenced through a GlobalRef to its defining module
-# (Base.copy, DataFrames.nrow, Juliora.update_row_indices/update_col_indices,
-# Juliora._check_sentinel_absent) and the TidierData macros are invoked
-# through GlobalRef heads. Callers therefore do NOT need `using Tidier`,
-# `TidierData`, `DataFrames`, `copy`, or `nrow` in scope.
-macro filter_rows(m, exprs...)
-    td_filter = Expr(:macrocall, GlobalRef(TidierData, Symbol("@filter")), __source__, :df_temp, exprs...)
+# Hygiene: the expanded block is escaped so that the entry expression and the
+# TidierData column expressions (including caller-side `!!` interpolation)
+# evaluate in caller scope, while every helper and TidierData macro is
+# referenced through a GlobalRef to its defining module. Callers therefore do
+# NOT need `using Tidier`, `TidierData`, `DataFrames`, `copy`, or `nrow` in
+# scope.
+
+function _build_frame_selection_expr(
+        source::LineNumberNode,
+        td_macro::Symbol,
+        dims::Int,
+        m,
+        exprs,
+    )
+    df_arg = gensym("df")
+    m_val = gensym("m")
+    pos = gensym("pos")
+    field = dims == 1 ? :row_indices : :col_indices
+    sentinel = dims == 1 ? :__row_id__ : :__col_id__
+    td_call = Expr(:macrocall, GlobalRef(TidierData, td_macro), source, df_arg, exprs...)
+    index_expr = dims == 1 ? :($m_val[$pos, :]) : :($m_val[:, $pos])
     return esc(
         quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.row_indices)
-            $(GlobalRef(Juliora, :_check_sentinel_absent))(df_temp, "__row_id__")
-            df_temp.__row_id__ = 1:$(GlobalRef(DataFrames, :nrow))(df_temp)
-            local filtered_df = $(td_filter)
-            local kept_rows = filtered_df.__row_id__
-            m_val[kept_rows, :]
+            local $m_val = $m
+            local $pos = $(GlobalRef(Juliora, :_frame_positions))(
+                $df_arg -> $td_call,
+                $m_val.$field;
+                sentinel = $(QuoteNode(sentinel)),
+            )
+            $index_expr
         end
     )
+end
+
+function _build_relabel_expr(
+        source::LineNumberNode,
+        td_macro::Symbol,
+        dims::Int,
+        m,
+        exprs,
+    )
+    m_val = gensym("m")
+    df_temp = gensym("df")
+    relabelled = gensym("relabelled")
+    field = dims == 1 ? :row_indices : :col_indices
+    updater = dims == 1 ? :update_row_indices : :update_col_indices
+    td_call = Expr(:macrocall, GlobalRef(TidierData, td_macro), source, df_temp, exprs...)
+    return esc(
+        quote
+            local $m_val = $m
+            local $df_temp = $(GlobalRef(Base, :copy))($m_val.$field)
+            local $relabelled = $td_call
+            $(GlobalRef(Juliora, updater))($m_val, $relabelled)
+        end
+    )
+end
+
+macro filter_rows(m, exprs...)
+    return _build_frame_selection_expr(__source__, Symbol("@filter"), 1, m, exprs)
 end
 
 macro filter_cols(m, exprs...)
-    td_filter = Expr(:macrocall, GlobalRef(TidierData, Symbol("@filter")), __source__, :df_temp, exprs...)
-    return esc(
-        quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.col_indices)
-            $(GlobalRef(Juliora, :_check_sentinel_absent))(df_temp, "__col_id__")
-            df_temp.__col_id__ = 1:$(GlobalRef(DataFrames, :nrow))(df_temp)
-            local filtered_df = $(td_filter)
-            local kept_cols = filtered_df.__col_id__
-            m_val[:, kept_cols]
-        end
-    )
-end
-
-macro mutate_rows(m, exprs...)
-    td_mutate = Expr(:macrocall, GlobalRef(TidierData, Symbol("@mutate")), __source__, :df_temp, exprs...)
-    return esc(
-        quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.row_indices)
-            local mutated_df = $(td_mutate)
-            $(GlobalRef(Juliora, :update_row_indices))(m_val, mutated_df)
-        end
-    )
-end
-
-macro mutate_cols(m, exprs...)
-    td_mutate = Expr(:macrocall, GlobalRef(TidierData, Symbol("@mutate")), __source__, :df_temp, exprs...)
-    return esc(
-        quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.col_indices)
-            local mutated_df = $(td_mutate)
-            $(GlobalRef(Juliora, :update_col_indices))(m_val, mutated_df)
-        end
-    )
-end
-
-macro select_rows(m, exprs...)
-    td_select = Expr(:macrocall, GlobalRef(TidierData, Symbol("@select")), __source__, :df_temp, exprs...)
-    return esc(
-        quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.row_indices)
-            local selected_df = $(td_select)
-            $(GlobalRef(Juliora, :update_row_indices))(m_val, selected_df)
-        end
-    )
-end
-
-macro select_cols(m, exprs...)
-    td_select = Expr(:macrocall, GlobalRef(TidierData, Symbol("@select")), __source__, :df_temp, exprs...)
-    return esc(
-        quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.col_indices)
-            local selected_df = $(td_select)
-            $(GlobalRef(Juliora, :update_col_indices))(m_val, selected_df)
-        end
-    )
-end
-
-macro rename_rows(m, exprs...)
-    td_rename = Expr(:macrocall, GlobalRef(TidierData, Symbol("@rename")), __source__, :df_temp, exprs...)
-    return esc(
-        quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.row_indices)
-            local renamed_df = $(td_rename)
-            $(GlobalRef(Juliora, :update_row_indices))(m_val, renamed_df)
-        end
-    )
-end
-
-macro rename_cols(m, exprs...)
-    td_rename = Expr(:macrocall, GlobalRef(TidierData, Symbol("@rename")), __source__, :df_temp, exprs...)
-    return esc(
-        quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.col_indices)
-            local renamed_df = $(td_rename)
-            $(GlobalRef(Juliora, :update_col_indices))(m_val, renamed_df)
-        end
-    )
+    return _build_frame_selection_expr(__source__, Symbol("@filter"), 2, m, exprs)
 end
 
 macro slice_rows(m, exprs...)
-    td_slice = Expr(:macrocall, GlobalRef(TidierData, Symbol("@slice")), __source__, :df_temp, exprs...)
-    return esc(
-        quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.row_indices)
-            $(GlobalRef(Juliora, :_check_sentinel_absent))(df_temp, "__row_id__")
-            df_temp.__row_id__ = 1:$(GlobalRef(DataFrames, :nrow))(df_temp)
-            local sliced_df = $(td_slice)
-            local kept_rows = sliced_df.__row_id__
-            m_val[kept_rows, :]
-        end
-    )
+    return _build_frame_selection_expr(__source__, Symbol("@slice"), 1, m, exprs)
 end
 
 macro slice_cols(m, exprs...)
-    td_slice = Expr(:macrocall, GlobalRef(TidierData, Symbol("@slice")), __source__, :df_temp, exprs...)
-    return esc(
-        quote
-            local m_val = $m
-            local df_temp = $(GlobalRef(Base, :copy))(m_val.col_indices)
-            $(GlobalRef(Juliora, :_check_sentinel_absent))(df_temp, "__col_id__")
-            df_temp.__col_id__ = 1:$(GlobalRef(DataFrames, :nrow))(df_temp)
-            local sliced_df = $(td_slice)
-            local kept_cols = sliced_df.__col_id__
-            m_val[:, kept_cols]
-        end
-    )
+    return _build_frame_selection_expr(__source__, Symbol("@slice"), 2, m, exprs)
+end
+
+macro mutate_rows(m, exprs...)
+    return _build_relabel_expr(__source__, Symbol("@mutate"), 1, m, exprs)
+end
+
+macro mutate_cols(m, exprs...)
+    return _build_relabel_expr(__source__, Symbol("@mutate"), 2, m, exprs)
+end
+
+macro select_rows(m, exprs...)
+    return _build_relabel_expr(__source__, Symbol("@select"), 1, m, exprs)
+end
+
+macro select_cols(m, exprs...)
+    return _build_relabel_expr(__source__, Symbol("@select"), 2, m, exprs)
+end
+
+macro rename_rows(m, exprs...)
+    return _build_relabel_expr(__source__, Symbol("@rename"), 1, m, exprs)
+end
+
+macro rename_cols(m, exprs...)
+    return _build_relabel_expr(__source__, Symbol("@rename"), 2, m, exprs)
 end

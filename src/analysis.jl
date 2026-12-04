@@ -84,17 +84,6 @@ function _require_leontief(mrio::MRIO)
 end
 
 """
-    filter_matrix(m::AbstractMatrixEntry, row_condition, col_condition)
-
-Filter both rows and columns using separate condition functions.
-"""
-function filter_matrix(m::AbstractMatrixEntry, row_condition, col_condition)
-    row_mask = [row_condition(NamedTuple(row)) for row in eachrow(m.row_indices)]
-    col_mask = [col_condition(NamedTuple(row)) for row in eachrow(m.col_indices)]
-    return m[row_mask, col_mask]
-end
-
-"""
     to_long_dataframe(m::AbstractMatrixEntry; value_name::String="value")
 
 Convert a MatrixEntry to long-form DataFrame suitable for TidierData operations.

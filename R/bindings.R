@@ -370,6 +370,37 @@ aggregate.GroupedMatrixEntry <- function(x, func, ...) {
   jl_call("Juliora.aggregate", x, func_jl)
 }
 
+#' Evaluate a row-wise R predicate closure over an index data.frame
+#'
+#' Evaluates `f` once per row in R (avoiding per-row Julia-to-R callbacks),
+#' passing each row as a named list. Strict: an `NA` or non-scalar-logical
+#' return value raises an error naming the offending row index.
+#'
+#' @param df A data.frame of index labels.
+#' @param f A predicate function accepting a named list and returning a single
+#'   non-NA logical value.
+#' @return A logical vector of length `nrow(df)`.
+#' @noRd
+.closure_mask <- function(df, f) {
+  n <- nrow(df)
+  mask <- logical(n)
+  for (i in seq_len(n)) {
+    row <- lapply(df, `[[`, i)
+    res <- f(row)
+    if (!is.logical(res) || !is.null(dim(res)) || length(res) != 1L || is.na(res)) {
+      stop(
+        "Predicate must return a single non-NA logical value, got ",
+        typeof(res), " of length ", length(res),
+        if (length(res) == 1L && is.na(res)) " (NA)" else "",
+        " at row ", i, ".",
+        call. = FALSE
+      )
+    }
+    mask[i] <- res
+  }
+  mask
+}
+
 #' Filter rows of a MatrixEntry based on a condition function
 #'
 #' @title Filter rows of MatrixEntry
@@ -393,9 +424,8 @@ filter_rows <- function(m, condition_func) {
     stop("Argument 'condition_func' must be a function.", call. = FALSE)
   }
 
-  # The R closure is passed directly: JuliaConnectoR forwards it to Julia via
-  # its callback mechanism.
-  jl_call("Juliora.filter_rows", m, condition_func)
+  mask <- .closure_mask(m$row_indices, condition_func)
+  m[mask, ]
 }
 
 #' Filter columns of a MatrixEntry based on a condition function
@@ -421,9 +451,8 @@ filter_cols <- function(m, condition_func) {
     stop("Argument 'condition_func' must be a function.", call. = FALSE)
   }
 
-  # The R closure is passed directly: JuliaConnectoR forwards it to Julia via
-  # its callback mechanism.
-  jl_call("Juliora.filter_cols", m, condition_func)
+  mask <- .closure_mask(m$col_indices, condition_func)
+  m[, mask]
 }
 
 #' Drop redundant dimensions, or drop rows/columns from Juliora objects
@@ -578,35 +607,6 @@ drop_mut <- function(m, indices, dims = 1) {
   m$row_indices <- .julia_df_to_dataframe(jl_call("Base.getproperty", m, JuliaConnectoR::juliaEval(":row_indices"), .wrap = FALSE))
 
   return(m)
-}
-
-#' Subset a MatrixEntry by condition functions
-#'
-#' @title Filter both dimensions of MatrixEntry
-#' @description Filter both rows and columns using separate condition functions.
-#'
-#' @param m A MatrixEntry object.
-#' @param row_condition A function that takes a list (row of row_indices) and returns a logical.
-#' @param col_condition A function that takes a list (column of col_indices) and returns a logical.
-#'
-#' @return A MatrixEntry object.
-#' @export
-#'
-#' @examples
-#' \dontrun{
-#' filtered <- filter_matrix(me, function(r) r$Country == "USA", function(c) c$Sector == "Agr")
-#' }
-filter_matrix <- function(m, row_condition, col_condition) {
-  if (!is_matrix_entry(m)) {
-    stop("Argument 'm' must be a MatrixEntry or LeontiefFactorization object.", call. = FALSE)
-  }
-  if (!is.function(row_condition) || !is.function(col_condition)) {
-    stop("Row and column conditions must be functions.", call. = FALSE)
-  }
-
-  # R closures are passed directly: JuliaConnectoR forwards them to Julia via
-  # its callback mechanism.
-  jl_call("Juliora.filter_matrix", m, row_condition, col_condition)
 }
 
 #' Convert a MatrixEntry to long-form DataFrame
@@ -1165,9 +1165,6 @@ filter.MRIO <- function(.data, ...) {
     )
   }
   meta <- .data$Z$row_indices
-  meta$.row_idx_temp <- seq_len(nrow(meta))
-  filtered_meta <- dplyr::filter(meta, ...)
-  mask <- logical(nrow(meta))
-  mask[filtered_meta$.row_idx_temp] <- TRUE
+  mask <- .positions_to_mask(.kept_positions(meta, dplyr::filter, ...), nrow(meta))
   filter_sectors(.data, mask)
 }

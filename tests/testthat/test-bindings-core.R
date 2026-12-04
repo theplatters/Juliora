@@ -72,19 +72,61 @@ test_that("filter_cols works with a real R closure and filters values", {
   expect_equal(as.vector(filtered$data), c(20, 50, 80))
 })
 
-test_that("filter_matrix works with two R closures", {
+test_that("chained filter_cols(filter_rows(...)) replaces removed filter_matrix", {
+  expect_false(exists("filter_matrix", envir = asNamespace("Juliora"), inherits = FALSE))
+
   skip_if_not(is_julia_available(), "Julia environment not available for testing")
   me <- make_core_entry()
 
-  filtered <- filter_matrix(
-    me,
-    function(row) row$CountryCode %in% c("USA", "CHN"),
+  filtered <- filter_cols(
+    filter_rows(me, function(row) row$CountryCode %in% c("USA", "CHN")),
     function(col) col$Sector %in% c("Agr", "Ser")
   )
 
   expect_s3_class(filtered, "MatrixEntry")
   expect_equal(dim(filtered), c(2, 2))
   expect_equal(as.vector(filtered$data), c(10, 40, 30, 60))
+})
+
+test_that(".closure_mask enforces strict scalar non-NA logical results", {
+  df <- data.frame(
+    CountryCode = c("USA", "CHN", "DEU"),
+    Val = c(10, NA, 30),
+    stringsAsFactors = FALSE
+  )
+
+  # Normal call
+  expect_identical(
+    Juliora:::.closure_mask(df, function(row) row$CountryCode != "CHN"),
+    c(TRUE, FALSE, TRUE)
+  )
+
+  # NA result errors with offending row index
+  expect_error(
+    Juliora:::.closure_mask(df, function(row) row$Val > 5),
+    "row 2"
+  )
+
+  # Non-scalar logical result errors with offending row index
+  expect_error(
+    Juliora:::.closure_mask(df, function(row) c(TRUE, FALSE)),
+    "row 1"
+  )
+  expect_error(
+    Juliora:::.closure_mask(df, function(row) logical(0)),
+    "row 1"
+  )
+
+  # Non-logical result errors with offending row index
+  expect_error(
+    Juliora:::.closure_mask(df, function(row) if (row$CountryCode == "USA") TRUE else 1),
+    "row 2"
+  )
+
+  skip_if_not(is_julia_available(), "Julia environment not available for testing")
+  me <- make_core_entry()
+  expect_error(filter_rows(me, function(row) if (row$CountryCode == "CHN") NA else TRUE), "row 2")
+  expect_error(filter_cols(me, function(col) c(TRUE, FALSE)), "row 1")
 })
 
 test_that("filter helpers reject non-function conditions", {
@@ -94,10 +136,6 @@ test_that("filter helpers reject non-function conditions", {
 
   expect_error(filter_rows(me, "USA"), "must be a function")
   expect_error(filter_cols(me, 42), "must be a function")
-  expect_error(
-    filter_matrix(me, function(row) TRUE, "not-a-function"),
-    "must be functions"
-  )
 })
 
 test_that("add_calculated_column works with an R closure", {

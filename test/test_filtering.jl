@@ -85,7 +85,14 @@ end
     @test nrow(no_match.col_indices) == 0
 end
 
-@testset "Filter Matrix Function" begin
+struct _TestCountryPred
+    target::String
+end
+(p::_TestCountryPred)(row) = row.Country == p.target
+
+@testset "Chained Row and Column Filtering" begin
+    @test !isdefined(IO, :filter_matrix)
+
     data = [1.0 2.0 3.0; 4.0 5.0 6.0; 7.0 8.0 9.0; 10.0 11.0 12.0]
     row_df = DataFrame(
         Country = ["USA", "CHN", "DEU", "JPN"],
@@ -98,11 +105,11 @@ end
 
     matrix_entry = IO.MatrixEntry(data, col_df, row_df)
 
-    # Test filtering both dimensions
-    developed_to_eu = filter_matrix(
-        matrix_entry,
-        row -> row.Developed,
-        col -> col.EU
+    # Test filtering both dimensions via chained Base.filter
+    developed_to_eu = filter(
+        col -> col.EU,
+        filter(row -> row.Developed, matrix_entry; dims = 1);
+        dims = 2,
     )
     @test size(developed_to_eu.data) == (3, 1)  # USA, DEU, JPN → DEU
     @test developed_to_eu.data == [3.0; 9.0; 12.0;;]
@@ -110,31 +117,99 @@ end
     @test developed_to_eu.col_indices.Country == ["DEU"]
 
     # Test specific country-to-country flows
-    usa_to_china = filter_matrix(
-        matrix_entry,
-        row -> row.Country == "USA",
-        col -> col.Country == "CHN"
+    usa_to_china = filter(
+        col -> col.Country == "CHN",
+        filter(row -> row.Country == "USA", matrix_entry; dims = 1);
+        dims = 2,
     )
     @test size(usa_to_china.data) == (1, 1)
     @test usa_to_china.data[1, 1] == 2.0
 
     # Test same condition for both dimensions
-    same_countries = filter_matrix(
-        matrix_entry,
-        row -> row.Country in ["USA", "DEU"],
-        col -> col.Country in ["USA", "DEU"]
+    same_countries = filter(
+        col -> col.Country in ["USA", "DEU"],
+        filter(row -> row.Country in ["USA", "DEU"], matrix_entry; dims = 1);
+        dims = 2,
     )
     @test size(same_countries.data) == (2, 2)
     @test same_countries.row_indices.Country == ["USA", "DEU"]
     @test same_countries.col_indices.Country == ["USA", "DEU"]
 
     # Test empty result
-    impossible = filter_matrix(
-        matrix_entry,
-        row -> row.Country == "NONE",
-        col -> col.Country == "NONE"
+    impossible = filter(
+        col -> col.Country == "NONE",
+        filter(row -> row.Country == "NONE", matrix_entry; dims = 1);
+        dims = 2,
     )
     @test size(impossible.data) == (0, 0)
+end
+
+@testset "Selection: _label_mask and callable predicates" begin
+    row_df = DataFrame(
+        Country = ["USA", "CHN", "DEU", "JPN"],
+        Population = Union{Int, Missing}[330, missing, 83, 125],
+    )
+    col_df = DataFrame(Country = ["USA", "CHN"])
+    me = IO.MatrixEntry([1.0 2.0; 3.0 4.0; 5.0 6.0; 7.0 8.0], col_df, row_df)
+
+    # Type-inferred BitVector mask
+    mask = @inferred IO._label_mask(row -> row.Country in ("USA", "DEU"), row_df)
+    @test mask isa BitVector
+    @test mask == BitVector([true, false, true, false])
+
+    empty_df = DataFrame(Country = String[])
+    empty_mask = @inferred IO._label_mask(row -> row.Country == "USA", empty_df)
+    @test empty_mask isa BitVector
+    @test isempty(empty_mask)
+
+    # Strictness: missing result throws ArgumentError naming row index and value
+    err_missing = try
+        IO._label_mask(row -> row.Population > 100, row_df)
+        nothing
+    catch e
+        e
+    end
+    @test err_missing isa ArgumentError
+    @test occursin("row 2", err_missing.msg)
+    @test occursin("missing", err_missing.msg)
+
+    # Strictness: non-Bool result throws ArgumentError naming row index and value
+    err_int = try
+        IO._label_mask(row -> row.Country == "USA" ? true : 42, row_df)
+        nothing
+    catch e
+        e
+    end
+    @test err_int isa ArgumentError
+    @test occursin("row 2", err_int.msg)
+    @test occursin("42", err_int.msg)
+
+    err_str = try
+        IO._label_mask(row -> "yes", row_df)
+        nothing
+    catch e
+        e
+    end
+    @test err_str isa ArgumentError
+    @test occursin("row 1", err_str.msg)
+    @test occursin("yes", err_str.msg)
+
+    # Callable struct predicate works in Base.filter, filter_rows, and filter_cols
+    pred = _TestCountryPred("CHN")
+    @test (@inferred IO._label_mask(pred, row_df)) == BitVector([false, true, false, false])
+
+    fr = filter(pred, me; dims = 1)
+    @test size(fr.data) == (1, 2)
+    @test fr.row_indices.Country == ["CHN"]
+    @test fr.data == [3.0 4.0]
+
+    fc = filter(pred, me; dims = 2)
+    @test size(fc.data) == (4, 1)
+    @test fc.col_indices.Country == ["CHN"]
+    @test fc.data == [2.0; 4.0; 6.0; 8.0;;]
+
+    @test filter_rows(me, pred).data == fr.data
+    @test filter_cols(me, pred).data == fc.data
 end
 
 @testset "Filtering Edge Cases" begin

@@ -419,99 +419,42 @@ end
 # Boolean indexing with functions on row/column indices
 
 """
-	filter_rows(m::AbstractMatrixEntry, condition_func)
+    Base.filter(f, m::AbstractMatrixEntry; dims::Int = 1)
 
-Filter rows based on a condition function applied to row indices.
+Filter rows (`dims = 1`, default) or columns (`dims = 2`) of `m` using a
+predicate `f` applied to each label row as a `NamedTuple`.
 
-# Arguments
-- `m::AbstractMatrixEntry`: The matrix entry to filter
-- `condition_func`: Function that takes a NamedTuple (row) and returns Bool
+This is the canonical filtering interface for `MatrixEntry` and other
+`AbstractMatrixEntry` types. `f` may be any callable (function, closure, or
+callable struct) returning a `Bool`; returning `missing` or any non-`Bool`
+value throws an `ArgumentError`.
 
-# Returns
-- `MatrixEntry`: New MatrixEntry with filtered rows
-
-# Examples
-```jldoctest
-julia> using DataFrames
-
-julia> data = [1.0 2.0; 3.0 4.0; 5.0 6.0];
-
-julia> row_df = DataFrame(Country=["USA", "CHN", "DEU"], Sector=["Agr", "Man", "Ser"]);
-
-julia> col_df = DataFrame(Country=["USA", "CHN"], Sector=["Agr", "Man"]);
-
-julia> matrix_entry = MatrixEntry(data, col_df, row_df);
-
-julia> developed = filter_rows(matrix_entry, row -> row.Country in ["USA", "DEU"]);
-
-julia> size(developed.data)
-(2, 2)
-
-julia> developed.row_indices.Country
-2-element Vector{String}:
- "USA"
- "DEU"
-
-julia> manufacturing = filter_rows(matrix_entry, row -> row.Sector == "Man");
-
-julia> size(manufacturing.data)
-(1, 2)
-```
+See also [`filter_rows`](@ref) and [`filter_cols`](@ref), which are thin
+aliases for `dims = 1` and `dims = 2`.
 """
-function filter_rows(m::AbstractMatrixEntry, condition_func)
-    row_mask = [condition_func(NamedTuple(row)) for row in eachrow(m.row_indices)]
-    return m[row_mask, :]
-end
-
-"""
-	filter_cols(m::MatrixEntry, condition_func)
-
-Filter columns based on a condition function applied to column indices.
-
-# Arguments
-- `m::MatrixEntry`: The matrix entry to filter
-- `condition_func`: Function that takes a NamedTuple (column) and returns Bool
-
-# Returns
-- `MatrixEntry`: New MatrixEntry with filtered columns
-
-# Examples
-```jldoctest
-julia> using DataFrames
-
-julia> data = [1.0 2.0; 3.0 4.0; 5.0 6.0];
-
-julia> row_df = DataFrame(Country=["USA", "CHN", "DEU"], Sector=["Agr", "Man", "Ser"]);
-
-julia> col_df = DataFrame(Country=["USA", "CHN"], Sector=["Agr", "Man"]);
-
-julia> matrix_entry = MatrixEntry(data, col_df, row_df);
-
-julia> china_cols = filter_cols(matrix_entry, col -> col.Country == "CHN");
-
-julia> size(china_cols.data)
-(3, 1)
-
-julia> china_cols.col_indices.Country
-1-element Vector{String}:
- "CHN"
-```
-"""
-function filter_cols(m::AbstractMatrixEntry, condition_func)
-    col_mask = [condition_func(NamedTuple(row)) for row in eachrow(m.col_indices)]
-    return m[:, col_mask]
-end
-
-function Base.filter(fun::Function, m::AbstractMatrixEntry; dims::Int = 1)
-    if dims != 1 && dims != 2
+function Base.filter(f, m::AbstractMatrixEntry; dims::Int = 1)
+    if dims == 1
+        return m[_label_mask(f, m.row_indices), :]
+    elseif dims == 2
+        return m[:, _label_mask(f, m.col_indices)]
+    else
         throw(ArgumentError("dims must be 1 or 2, got $dims"))
     end
-    if dims == 1
-        return filter_rows(m, fun)
-    else
-        return filter_cols(m, fun)
-    end
 end
+
+"""
+    filter_rows(m::AbstractMatrixEntry, f)
+
+Thin alias for `filter(f, m; dims = 1)`.
+"""
+filter_rows(m::AbstractMatrixEntry, f) = filter(f, m; dims = 1)
+
+"""
+    filter_cols(m::AbstractMatrixEntry, f)
+
+Thin alias for `filter(f, m; dims = 2)`.
+"""
+filter_cols(m::AbstractMatrixEntry, f) = filter(f, m; dims = 2)
 
 struct GroupedMatrixEntry <: AbstractMatrixEntry
     original::MatrixEntry

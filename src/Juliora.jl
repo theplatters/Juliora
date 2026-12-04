@@ -12,7 +12,7 @@ using PrecompileTools
 export Eora, Gloria, MRIO, assemble_mrio, parse_gloria_sut, save_gloria_cache, load_gloria_cache, EnvironmentalExtension, groupby, aggregate, filter_rows, filter_cols, filter_sectors, drop, drop!
 export MatrixEntry, SeriesEntry
 export solve_leontief, sum_rows, sum_cols
-export filter_matrix, to_long_dataframe, from_long_dataframe, groupby_matrix, sum_by_country, sum_by_sector, add_calculated_column, pivot_matrix_to_wide, matrix_summary, country_summary, environmental_impact, induced_production
+export to_long_dataframe, from_long_dataframe, groupby_matrix, sum_by_country, sum_by_sector, add_calculated_column, pivot_matrix_to_wide, matrix_summary, country_summary, environmental_impact, induced_production
 export countries, country, sectors, sector, stressors, stressor
 export @filter_rows, @filter_cols, @mutate_rows, @mutate_cols, @select_rows, @select_cols, @rename_rows, @rename_cols, @slice_rows, @slice_cols
 export update_row_indices, update_col_indices
@@ -91,6 +91,7 @@ function _build_lookup(indices::DataFrame, what::String)
     return lookup
 end
 
+include("selection.jl")
 include("seriesentry.jl")
 include("matrixentry.jl")
 include("LeontiefFactorization.jl")

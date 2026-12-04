@@ -38,6 +38,7 @@ The full test suite is large (especially `graphs` and `gloria`, plus R `JuliaCon
 
 | Area touched | Targeted test command |
 | --- | --- |
+| `src/selection.jl` | `Pkg.test(test_args = ["filtering", "tidier", "sectors"])` |
 | `src/matrixentry.jl` | `Pkg.test(test_args = ["matrixentry", "boolean_indexing", "filtering"])` |
 | `src/seriesentry.jl` | `Pkg.test(test_args = ["seriesentry"])` |
 | `src/LeontiefFactorization.jl` | `Pkg.test(test_args = ["leontief"])` |

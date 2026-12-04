@@ -432,6 +432,5 @@ end
 
 function filter_sectors(predicate, mrio::MRIO)::MRIO
     _require_square_mrio(mrio)
-    mask = Bool[predicate(NamedTuple(row)) for row in eachrow(mrio.T.row_indices)]
-    return filter_sectors(mrio, mask)
+    return filter_sectors(mrio, _label_mask(predicate, mrio.T.row_indices))
 end

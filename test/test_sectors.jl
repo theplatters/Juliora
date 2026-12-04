@@ -38,3 +38,28 @@ end
     @test sectors(DataFrame(Industry = ["A", "B", "A"])) == ["A", "B"]
     @test sectors(DataFrame(CountryCode = ["AUT"])) == String[]
 end
+
+@testset "filter_sectors(pred, mrio) matches mask form" begin
+    indices = DataFrame(
+        CountryCode = ["AUT", "AUT", "DEU", "DEU"],
+        Sector = ["Agriculture", "Manufacturing", "Agriculture", "Manufacturing"],
+    )
+    mrio = sector_test_mrio(indices)
+    mask = [true, false, true, false]
+
+    by_mask = filter_sectors(mrio, mask)
+    by_pred = filter_sectors(row -> row.Sector == "Agriculture", mrio)
+
+    @test by_pred.T.data == by_mask.T.data
+    @test by_pred.T.row_indices == by_mask.T.row_indices
+    @test by_pred.T.col_indices == by_mask.T.col_indices
+    @test by_pred.A.data == by_mask.A.data
+    @test by_pred.FD.data == by_mask.FD.data
+    @test by_pred.VA.data == by_mask.VA.data
+    @test by_pred.X.data == by_mask.X.data
+    @test sectors(by_pred) == ["Agriculture"]
+
+    # Strict predicate error propagation through _label_mask
+    @test_throws ArgumentError filter_sectors(row -> missing, mrio)
+    @test_throws ArgumentError filter_sectors(row -> 1, mrio)
+end

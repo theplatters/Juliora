@@ -87,6 +87,53 @@ as.data.frame.SeriesEntry <- function(x, row.names = NULL, optional = FALSE, ...
   1
 }
 
+#' Apply a dplyr row-selecting verb to an index data.frame and return kept positions
+#'
+#' @param df A data.frame of index labels.
+#' @param verb A dplyr verb such as `dplyr::filter` or `dplyr::slice`.
+#' @param ... Expressions forwarded to `verb`.
+#' @param sentinel Internal bookkeeping column name (must not already exist in `df`).
+#' @return Integer vector of 1-based row positions in the order returned by `verb`.
+#' @noRd
+.kept_positions <- function(df, verb, ..., sentinel = ".__juliora_pos__") {
+  if (sentinel %in% names(df)) {
+    stop(
+      "Index frame already contains a column named '", sentinel,
+      "'; rename it before filtering or slicing.",
+      call. = FALSE
+    )
+  }
+  df[[sentinel]] <- seq_len(nrow(df))
+  kept_df <- verb(df, ...)
+  as.integer(kept_df[[sentinel]])
+}
+
+#' Convert 1-based row positions into a logical mask of length `n`
+#'
+#' @param positions Integer vector of kept 1-based positions.
+#' @param n Total number of rows.
+#' @return Logical vector of length `n`.
+#' @noRd
+.positions_to_mask <- function(positions, n) {
+  mask <- rep(FALSE, n)
+  mask[positions] <- TRUE
+  mask
+}
+
+#' Convert an R integer vector for Julia indexing (preserving length-1 as a vector)
+#'
+#' @param x Integer vector of 1-based positions.
+#' @return Object suitable for passing to Julia `Base.getindex` as `AbstractVector{<:Integer}`.
+#' @noRd
+.as_jl_int_vec <- function(x) {
+  x <- as.integer(x)
+  if (length(x) == 1L) {
+    jl_call("Base.vect", x, .wrap = FALSE)
+  } else {
+    x
+  }
+}
+
 #' Filter rows or columns of a MatrixEntry using dplyr syntax
 #'
 #' @title Filter MatrixEntry
@@ -110,23 +157,15 @@ filter.MatrixEntry <- function(.data, ..., .dims = NULL) {
   } else {
     .dims <- .validate_dims(.dims)
   }
-  
+
   if (.dims == 1) {
     row_df <- .data$row_indices
-    row_df$.row_id <- seq_len(nrow(row_df))
-    filtered_row_df <- dplyr::filter(row_df, ...)
-    kept_rows <- filtered_row_df$.row_id
-    logical_mask <- rep(FALSE, nrow(row_df))
-    logical_mask[kept_rows] <- TRUE
-    return(.data[logical_mask, ])
+    mask <- .positions_to_mask(.kept_positions(row_df, dplyr::filter, ...), nrow(row_df))
+    return(.data[mask, ])
   } else if (.dims == 2) {
     col_df <- .data$col_indices
-    col_df$.col_id <- seq_len(nrow(col_df))
-    filtered_col_df <- dplyr::filter(col_df, ...)
-    kept_cols <- filtered_col_df$.col_id
-    logical_mask <- rep(FALSE, nrow(col_df))
-    logical_mask[kept_cols] <- TRUE
-    return(.data[, logical_mask])
+    mask <- .positions_to_mask(.kept_positions(col_df, dplyr::filter, ...), nrow(col_df))
+    return(.data[, mask])
   } else {
     stop(".dims must be 1 (rows) or 2 (columns)", call. = FALSE)
   }
@@ -144,12 +183,8 @@ filter.MatrixEntry <- function(.data, ..., .dims = NULL) {
 #' @export
 filter.SeriesEntry <- function(.data, ...) {
   col_df <- .data$col_indices
-  col_df$.col_id <- seq_len(nrow(col_df))
-  filtered_col_df <- dplyr::filter(col_df, ...)
-  kept_cols <- filtered_col_df$.col_id
-  logical_mask <- rep(FALSE, nrow(col_df))
-  logical_mask[kept_cols] <- TRUE
-  return(.data[logical_mask])
+  mask <- .positions_to_mask(.kept_positions(col_df, dplyr::filter, ...), nrow(col_df))
+  .data[mask]
 }
 
 #' Select columns from MatrixEntry index metadata using dplyr syntax
@@ -358,27 +393,19 @@ relocate.SeriesEntry <- function(.data, ...) {
 slice.MatrixEntry <- function(.data, ..., .dims = 1) {
   .dims <- .validate_dims(.dims)
   if (.dims == 1) {
-    row_df <- .data$row_indices
-    row_df$.row_id <- seq_len(nrow(row_df))
-    sliced_row_df <- dplyr::slice(row_df, ...)
-    kept_rows <- sliced_row_df$.row_id
+    kept_rows <- .kept_positions(.data$row_indices, dplyr::slice, ...)
     if (anyDuplicated(kept_rows) > 0L) {
-      stop("slice() with duplicate indices is not supported for MatrixEntry (row/column masks cannot represent repetition)", call. = FALSE)
+      stop("slice() with duplicate indices is not supported for MatrixEntry", call. = FALSE)
     }
-    logical_mask <- rep(FALSE, nrow(row_df))
-    logical_mask[kept_rows] <- TRUE
-    return(.data[logical_mask, ])
+    get_julia_connection()
+    return(jl_call("Base.getindex", .data, .as_jl_int_vec(kept_rows), JuliaConnectoR::juliaEval(":")))
   } else if (.dims == 2) {
-    col_df <- .data$col_indices
-    col_df$.col_id <- seq_len(nrow(col_df))
-    sliced_col_df <- dplyr::slice(col_df, ...)
-    kept_cols <- sliced_col_df$.col_id
+    kept_cols <- .kept_positions(.data$col_indices, dplyr::slice, ...)
     if (anyDuplicated(kept_cols) > 0L) {
-      stop("slice() with duplicate indices is not supported for MatrixEntry (row/column masks cannot represent repetition)", call. = FALSE)
+      stop("slice() with duplicate indices is not supported for MatrixEntry", call. = FALSE)
     }
-    logical_mask <- rep(FALSE, nrow(col_df))
-    logical_mask[kept_cols] <- TRUE
-    return(.data[, logical_mask])
+    get_julia_connection()
+    return(jl_call("Base.getindex", .data, JuliaConnectoR::juliaEval(":"), .as_jl_int_vec(kept_cols)))
   } else {
     stop(".dims must be 1 or 2", call. = FALSE)
   }
@@ -395,16 +422,11 @@ slice.MatrixEntry <- function(.data, ..., .dims = 1) {
 #' @return A SeriesEntry object.
 #' @export
 slice.SeriesEntry <- function(.data, ...) {
-  col_df <- .data$col_indices
-  col_df$.col_id <- seq_len(nrow(col_df))
-  sliced_col_df <- dplyr::slice(col_df, ...)
-  kept_cols <- sliced_col_df$.col_id
+  kept_cols <- .kept_positions(.data$col_indices, dplyr::slice, ...)
   if (anyDuplicated(kept_cols) > 0L) {
-    stop("slice() with duplicate indices is not supported for SeriesEntry (masks cannot represent repetition)", call. = FALSE)
+    stop("slice() with duplicate indices is not supported for SeriesEntry", call. = FALSE)
   }
-  logical_mask <- rep(FALSE, nrow(col_df))
-  logical_mask[kept_cols] <- TRUE
-  return(.data[logical_mask])
+  jl_call("Base.getindex", .data, .as_jl_int_vec(kept_cols))
 }
 
 #' Group MatrixEntry index metadata using dplyr syntax

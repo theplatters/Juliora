@@ -122,11 +122,38 @@ test_that("slice S3 method works for MatrixEntry and SeriesEntry", {
   sliced_row <- me %>% dplyr::slice(1:2)
   expect_equal(dim(sliced_row), c(2, 3))
   expect_equal(sliced_row$row_indices$Country, c("USA", "CHN"))
-  
-  # Slice elements of SeriesEntry
+
+  # Slice preserves requested order on rows and columns
+  sliced_rev_row <- me %>% dplyr::slice(c(3, 1))
+  expect_equal(dim(sliced_rev_row), c(2, 3))
+  expect_equal(sliced_rev_row$row_indices$Country, c("DEU", "USA"))
+  expect_equal(as.matrix(sliced_rev_row$data), data_mat[c(3, 1), ])
+
+  sliced_rev_col <- me %>% dplyr::slice(c(3, 1), .dims = 2)
+  expect_equal(dim(sliced_rev_col), c(3, 2))
+  expect_equal(sliced_rev_col$col_indices$Sector, c("Ser", "Agr"))
+  expect_equal(as.matrix(sliced_rev_col$data), data_mat[, c(3, 1)])
+
+  # Length-1 and empty slices work for MatrixEntry
+  sliced_one <- me %>% dplyr::slice(2)
+  expect_equal(dim(sliced_one), c(1, 3))
+  expect_equal(as.character(sliced_one$row_indices$Country), "CHN")
+
+  sliced_empty <- me %>% dplyr::slice(0)
+  expect_equal(dim(sliced_empty), c(0, 3))
+
+  # Slice elements of SeriesEntry (including order preservation and length-1)
   sliced_se <- se %>% dplyr::slice(c(1, 3))
   expect_equal(length(sliced_se), 2)
   expect_equal(sliced_se$col_indices$Sector, c("Agr", "Ser"))
+
+  sliced_se_rev <- se %>% dplyr::slice(c(3, 1))
+  expect_equal(sliced_se_rev$col_indices$Sector, c("Ser", "Agr"))
+  expect_equal(as.vector(sliced_se_rev$data), c(3.5, 1.5))
+
+  sliced_se_one <- se %>% dplyr::slice(2)
+  expect_equal(length(sliced_se_one), 1)
+  expect_equal(as.vector(sliced_se_one$data), 2.5)
 })
 
 test_that("group_by and summarize/summarise work for aggregation", {
@@ -325,4 +352,45 @@ test_that("as.data.frame works on an empty SeriesEntry", {
   expect_equal(nrow(df_empty), 0)
   expect_true("Sector" %in% names(df_empty))
   expect_true("value" %in% names(df_empty))
+})
+
+test_that(".kept_positions shared helper works across filter.*, slice.*, and filter.MRIO", {
+  # Direct helper checks: filter, slice order, and sentinel collision
+  expect_identical(
+    Juliora:::.kept_positions(row_df, dplyr::filter, GDP > 5000),
+    c(1L, 2L)
+  )
+  expect_identical(
+    Juliora:::.kept_positions(row_df, dplyr::slice, c(3, 1)),
+    c(3L, 1L)
+  )
+  bad_df <- row_df
+  bad_df[[".__juliora_pos__"]] <- seq_len(nrow(bad_df))
+  expect_error(
+    Juliora:::.kept_positions(bad_df, dplyr::filter, GDP > 0),
+    "__juliora_pos__"
+  )
+
+  # Consistent behavior across filter.MatrixEntry, filter.SeriesEntry, slice.*, and filter.MRIO
+  expect_equal(as.character((me %>% dplyr::filter(Country == "DEU"))$row_indices$Country), "DEU")
+  expect_equal(as.character((se %>% dplyr::filter(Sector == "Ser"))$col_indices$Sector), "Ser")
+  expect_equal((me %>% dplyr::slice(c(2, 1)))$row_indices$Country, c("CHN", "USA"))
+  expect_equal((se %>% dplyr::slice(c(2, 1)))$col_indices$Sector, c("Man", "Agr"))
+
+  idx <- data.frame(
+    CountryCode = c("USA", "CHN"),
+    Sector = c("Agr", "Man"),
+    stringsAsFactors = FALSE
+  )
+  fd_idx <- data.frame(Category = "Households", stringsAsFactors = FALSE)
+  va_idx <- data.frame(Category = "Value added", stringsAsFactors = FALSE)
+  mrio <- MRIO(
+    MatrixEntry(matrix(c(10, 2, 3, 8), nrow = 2, byrow = TRUE), idx, idx),
+    MatrixEntry(matrix(c(5, 7), nrow = 2), fd_idx, idx),
+    MatrixEntry(matrix(c(4, 6), nrow = 1), idx, va_idx)
+  )
+  sub_mrio <- dplyr::filter(mrio, CountryCode == "CHN")
+  expect_s3_class(sub_mrio, "MRIO")
+  expect_equal(dim(sub_mrio$Z), c(1, 1))
+  expect_equal(as.character(sub_mrio$Z$row_indices$CountryCode), "CHN")
 })
