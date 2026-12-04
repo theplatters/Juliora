@@ -292,3 +292,32 @@ end
     @test nrow(agg2.col_indices) == 0
     @test nrow(agg2.row_indices) == 2
 end
+
+@testset "String-accepting groupby and _r_symbols" begin
+    @test IO._r_symbols(:Country) === :Country
+    @test IO._r_symbols("Country") === :Country
+    @test IO._r_symbols(["Country", "Sector"]) == [:Country, :Sector]
+    @test IO._r_symbols(Any["Country", :Sector]) == [:Country, :Sector]
+    @test IO._r_symbols(String[]) == Symbol[]
+
+    data = [1.0 2.0 3.0; 4.0 5.0 6.0; 7.0 8.0 9.0]
+    row_df = DataFrame(Country = ["USA", "USA", "CHN"], Sector = ["Agr", "Man", "Agr"])
+    col_df = DataFrame(Country = ["USA", "CHN", "CHN"], Sector = ["Agr", "Agr", "Man"])
+    m = IO.MatrixEntry(data, col_df, row_df)
+
+    g_sym = IO.groupby(m, :Country; dims = 1)
+    g_str = IO.groupby(m, "Country"; dims = 1)
+    @test g_str.cols === :Country
+    @test aggregate(g_str, sum).data == aggregate(g_sym, sum).data
+    @test aggregate(g_str, sum).row_indices == aggregate(g_sym, sum).row_indices
+
+    g_vec_sym = IO.groupby(m, [:Country, :Sector]; dims = 1)
+    g_vec_str = IO.groupby(m, ["Country", "Sector"]; dims = 1)
+    @test g_vec_str.cols == [:Country, :Sector]
+    @test aggregate(g_vec_str, sum).data == aggregate(g_vec_sym, sum).data
+
+    g_col_str = IO.groupby(m, "Country"; dims = 2)
+    g_col_sym = IO.groupby(m, :Country; dims = 2)
+    @test g_col_str.cols === :Country
+    @test aggregate(g_col_str, sum).data == aggregate(g_col_sym, sum).data
+end

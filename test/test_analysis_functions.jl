@@ -566,3 +566,57 @@ end
     @test s.total[1] == 5.0
     @test isnan(s.std[1])
 end
+
+@testset "String-accepting analysis entry points" begin
+    data = [1.0 2.0; 3.0 4.0; 5.0 6.0; 7.0 8.0]
+    row_df = DataFrame(
+        CountryCode = ["USA", "USA", "CHN", "CHN"],
+        Sector = ["Agr", "Man", "Agr", "Man"],
+    )
+    col_df = DataFrame(CountryCode = ["USA", "CHN"], Sector = ["Agr", "Man"])
+    m = IO.MatrixEntry(data, col_df, row_df)
+
+    # groupby_matrix with single String, multiple Strings, and Vector{String}
+    @test groupby_matrix(m, "CountryCode"; rows = true) ==
+        groupby_matrix(m, :CountryCode; rows = true)
+    @test groupby_matrix(m, "CountryCode", "Sector"; rows = true) ==
+        groupby_matrix(m, :CountryCode, :Sector; rows = true)
+    @test groupby_matrix(m, ["CountryCode", "Sector"]; rows = true) ==
+        groupby_matrix(m, [:CountryCode, :Sector]; rows = true)
+    @test groupby_matrix(m, "Sector"; rows = false) ==
+        groupby_matrix(m, :Sector; rows = false)
+
+    # sum_by_country / sum_by_sector with String dimension
+    for dim_str in ("both", "rows", "cols")
+        @test sum_by_country(m; dimension = dim_str) ==
+            sum_by_country(m; dimension = Symbol(dim_str))
+        @test sum_by_sector(m; dimension = dim_str) ==
+            sum_by_sector(m; dimension = Symbol(dim_str))
+    end
+    @test_throws ArgumentError sum_by_country(m; dimension = "invalid")
+    @test_throws ArgumentError sum_by_sector(m; dimension = "invalid")
+
+    # add_calculated_column with String col_name (both rows and cols)
+    r_sym = add_calculated_column(m, :IsUSA, r -> r.CountryCode == "USA"; to_rows = true)
+    r_str = add_calculated_column(m, "IsUSA", r -> r.CountryCode == "USA"; to_rows = true)
+    @test r_str.row_indices == r_sym.row_indices
+    @test r_str.data == r_sym.data
+
+    c_sym = add_calculated_column(m, :IsAgr, c -> c.Sector == "Agr"; to_rows = false)
+    c_str = add_calculated_column(m, "IsAgr", c -> c.Sector == "Agr"; to_rows = false)
+    @test c_str.col_indices == c_sym.col_indices
+
+    # pivot_matrix_to_wide with String and Vector{String}
+    @test pivot_matrix_to_wide(m, ["CountryCode", "Sector"], "Sector") ==
+        pivot_matrix_to_wide(m, [:CountryCode, :Sector], :Sector)
+
+    m_unique = IO.MatrixEntry(
+        [10.0 20.0; 30.0 40.0],
+        DataFrame(Sector = ["Agr", "Man"]),
+        DataFrame(Country = ["USA", "CHN"]),
+    )
+    @test pivot_matrix_to_wide(m_unique, "Country", "Sector") ==
+        pivot_matrix_to_wide(m_unique, :Country, :Sector)
+    @test pivot_matrix_to_wide(m_unique, ["Country"], "Sector", "flow") ==
+        pivot_matrix_to_wide(m_unique, [:Country], :Sector, "flow")
+end

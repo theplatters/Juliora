@@ -248,9 +248,10 @@ function groupby_matrix(
 end
 
 # Convenience method accepting the grouping columns as a single vector. This is
-# the path used by the R bindings, which pass one Vector{Symbol} argument rather
-# than splicing varargs. The positional signature differs from the varargs
-# method above (AbstractVector vs Vararg), so the two coexist without conflict.
+# the path used by the R bindings, which pass a String or Vector{String}
+# directly rather than converting columns to Symbols across the bridge. The
+# positional signature differs from the varargs method above (AbstractVector vs
+# Vararg), so the two coexist without conflict.
 function groupby_matrix(
         m::AbstractMatrixEntry, grouping_cols::AbstractVector;
         agg_func = sum,
@@ -265,14 +266,18 @@ end
 
 Sum matrix values by country codes. Accepts either the `CountryCode` or the
 `Country` index column on each side (resolved independently for rows and
-columns).
+columns). `dimension` may be a `Symbol` or `AbstractString` (`:both`, `:rows`,
+or `:cols`).
 """
-function sum_by_country(m::AbstractMatrixEntry; dimension = :both)
+function sum_by_country(m::AbstractMatrixEntry; dimension::Union{Symbol, AbstractString} = :both)
+    dim = _r_symbols(dimension)
+    dim in (:both, :rows, :cols) ||
+        throw(ArgumentError("dimension must be :both, :rows, or :cols, got $(repr(dimension))"))
     row_cc = _pick_col(names(m.row_indices), :CountryCode, :Country)
     col_cc = _pick_col(names(m.col_indices), :CountryCode, :Country)
-    if dimension == :rows
+    if dim == :rows
         return groupby_matrix(m, Symbol(row_cc); rows = true)
-    elseif dimension == :cols
+    elseif dim == :cols
         return groupby_matrix(m, Symbol(col_cc); rows = false)
     else  # both
         df = to_long_dataframe(m)
@@ -288,14 +293,18 @@ end
 
 Sum matrix values by sector codes. Accepts either the `Sector` or the
 `Industry` index column on each side (resolved independently for rows and
-columns).
+columns). `dimension` may be a `Symbol` or `AbstractString` (`:both`, `:rows`,
+or `:cols`).
 """
-function sum_by_sector(m::AbstractMatrixEntry; dimension = :both)
+function sum_by_sector(m::AbstractMatrixEntry; dimension::Union{Symbol, AbstractString} = :both)
+    dim = _r_symbols(dimension)
+    dim in (:both, :rows, :cols) ||
+        throw(ArgumentError("dimension must be :both, :rows, or :cols, got $(repr(dimension))"))
     row_sc = _pick_col(names(m.row_indices), :Sector, :Industry)
     col_sc = _pick_col(names(m.col_indices), :Sector, :Industry)
-    if dimension == :rows
+    if dim == :rows
         return groupby_matrix(m, Symbol(row_sc); rows = true)
-    elseif dimension == :cols
+    elseif dim == :cols
         return groupby_matrix(m, Symbol(col_sc); rows = false)
     else  # both
         df = to_long_dataframe(m)
@@ -332,6 +341,10 @@ function add_calculated_column(m::AbstractMatrixEntry, col_name::Symbol, calcula
     end
 end
 
+function add_calculated_column(m::AbstractMatrixEntry, col_name::AbstractString, calculation_func; to_rows = true)
+    return add_calculated_column(m, Symbol(col_name), calculation_func; to_rows = to_rows)
+end
+
 """
     pivot_matrix_to_wide(m::AbstractMatrixEntry, row_vars, col_var, value_var="value")
 
@@ -342,7 +355,8 @@ keys throw an informative `ArgumentError`. Aggregate first (e.g. with
 `groupby_matrix`) when the long-form data holds several values per key.
 """
 function pivot_matrix_to_wide(m::AbstractMatrixEntry, row_vars, col_var, value_var = "value")
-    row_vars = row_vars isa Symbol ? [row_vars] : collect(row_vars)
+    row_vars = row_vars isa Union{Symbol, AbstractString} ? [Symbol(row_vars)] : Symbol[Symbol(v) for v in row_vars]
+    col_var = Symbol(col_var)
     df = to_long_dataframe(m; value_name = value_var)
     row_id_cols = [Symbol("row_" * string(var)) for var in row_vars]
     col_id_col = Symbol("col_" * string(col_var))

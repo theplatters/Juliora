@@ -34,15 +34,7 @@ Eora <- function(path) {
   }
   path <- normalizePath(path, mustWork = FALSE)
 
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.Eora", path)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
+  jl_call("Juliora.Eora", path)
 }
 
 #' Load and construct complete Gloria MRIO database
@@ -79,15 +71,7 @@ Gloria <- function(path, version, year) {
   }
   path <- normalizePath(path, mustWork = FALSE)
 
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.Gloria", path, as.integer(version), as.integer(year))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
+  jl_call("Juliora.Gloria", path, as.integer(version), as.integer(year))
 }
 
 #' Create a new MRIO object from components
@@ -121,31 +105,11 @@ MRIO <- function(Z, Y, VA, X = NULL) {
     stop("Argument 'X' must be NULL, a SeriesEntry, or a numeric vector.", call. = FALSE)
   }
 
-  get_julia_connection()
-
-  res <- tryCatch({
-    if (is.null(X)) {
-      JuliaConnectoR::juliaCall(
-        "Juliora.MRIO",
-        Z = unwrap_julia_object(Z),
-        Y = unwrap_julia_object(Y),
-        VA = unwrap_julia_object(VA)
-      )
-    } else {
-      x_arg <- if (inherits(X, "SeriesEntry")) unwrap_julia_object(X) else as.numeric(X)
-      JuliaConnectoR::juliaCall(
-        "Juliora.MRIO",
-        Z = unwrap_julia_object(Z),
-        Y = unwrap_julia_object(Y),
-        VA = unwrap_julia_object(VA),
-        X = x_arg
-      )
-    }
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  if (is.null(X)) {
+    return(jl_call("Juliora.MRIO", Z = Z, Y = Y, VA = VA))
+  }
+  x_arg <- if (inherits(X, "SeriesEntry")) X else as.numeric(X)
+  jl_call("Juliora.MRIO", Z = Z, Y = Y, VA = VA, X = x_arg)
 }
 
 #' Parse Gloria Supply-Use Tables (SUT) files
@@ -188,15 +152,7 @@ parse_gloria_sut <- function(path, year, version = 60) {
   }
   path <- normalizePath(path, mustWork = FALSE)
 
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.parse_gloria_sut", path, as.integer(year), version = as.integer(version))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
+  jl_call("Juliora.parse_gloria_sut", path, as.integer(year), version = as.integer(version))
 }
 
 #' Create a MatrixEntry object
@@ -227,16 +183,8 @@ MatrixEntry <- function(data, col_indices, row_indices) {
   if (!is.data.frame(row_indices)) {
     stop("Argument 'row_indices' must be a data.frame.", call. = FALSE)
   }
-  
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.MatrixEntry", data, col_indices, row_indices)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
+
+  jl_call("Juliora.MatrixEntry", data, col_indices, row_indices)
 }
 
 #' Create a SeriesEntry object
@@ -262,16 +210,8 @@ SeriesEntry <- function(data, col_indices) {
   if (!is.data.frame(col_indices)) {
     stop("Argument 'col_indices' must be a data.frame.", call. = FALSE)
   }
-  
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.SeriesEntry", data, col_indices)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
+
+  jl_call("Juliora.SeriesEntry", data, col_indices)
 }
 
 #' Solve a Leontief system
@@ -301,19 +241,9 @@ solve_leontief <- function(factorization, final_demand) {
     stop("Argument 'final_demand' must be a numeric vector or matrix.", call. = FALSE)
   }
 
-  get_julia_connection()
-
   matrix_input <- is.matrix(final_demand)
   final_demand_arg <- if (matrix_input) final_demand else as.numeric(final_demand)
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall(
-      "Juliora.solve_leontief",
-      unwrap_julia_object(factorization),
-      final_demand_arg
-    )
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
+  res <- jl_call("Juliora.solve_leontief", factorization, final_demand_arg, .wrap = FALSE)
 
   if (matrix_input) as.matrix(res) else as.vector(res)
 }
@@ -339,18 +269,7 @@ sum_rows <- function(x) {
     stop("Argument 'x' must be a numeric matrix or MatrixEntry.", call. = FALSE)
   }
 
-  get_julia_connection()
-
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall(
-      "Juliora.sum_rows",
-      if (matrix_entry) unwrap_julia_object(x) else x
-    )
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  as.vector(res)
+  as.vector(jl_call("Juliora.sum_rows", x, .wrap = FALSE))
 }
 
 #' Sum matrix columns
@@ -374,18 +293,7 @@ sum_cols <- function(x) {
     stop("Argument 'x' must be a numeric matrix or MatrixEntry.", call. = FALSE)
   }
 
-  get_julia_connection()
-
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall(
-      "Juliora.sum_cols",
-      if (matrix_entry) unwrap_julia_object(x) else x
-    )
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  as.vector(res)
+  as.vector(jl_call("Juliora.sum_cols", x, .wrap = FALSE))
 }
 
 #' Group a MatrixEntry by columns in indices
@@ -415,24 +323,7 @@ groupby <- function(m, cols, dims = 1) {
     stop("Argument 'dims' must be 1 or 2.", call. = FALSE)
   }
 
-  get_julia_connection()
-
-  # Single Symbols cross via juliaCall("Symbol", ...); a multi-column
-  # grouping is passed as one R list of Symbols, which JuliaConnectoR
-  # delivers as a single Vector{Symbol} argument.
-  cols_jl <- if (length(cols) == 1) {
-    JuliaConnectoR::juliaCall("Symbol", cols)
-  } else {
-    lapply(cols, function(col) JuliaConnectoR::juliaCall("Symbol", col))
-  }
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.groupby", unwrap_julia_object(m), cols_jl, dims = as.integer(dims))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
+  jl_call("Juliora.groupby", m, cols, dims = as.integer(dims))
 }
 
 #' Aggregate a GroupedMatrixEntry using a function
@@ -462,8 +353,6 @@ aggregate.GroupedMatrixEntry <- function(x, func, ...) {
     stop("Argument 'x' must be a GroupedMatrixEntry object.", call. = FALSE)
   }
 
-  get_julia_connection()
-
   # Character strings are passed through to Julia's `aggregate` AbstractString
   # method (resolved via `Juliora.string_to_func`). Common R aggregation
   # functions are mapped to those same strings for correct, fast reduction;
@@ -478,13 +367,7 @@ aggregate.GroupedMatrixEntry <- function(x, func, ...) {
     stop("Argument 'func' must be a function or a single character string naming a Julia function.", call. = FALSE)
   }
 
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.aggregate", unwrap_julia_object(x), func_jl)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  jl_call("Juliora.aggregate", x, func_jl)
 }
 
 #' Filter rows of a MatrixEntry based on a condition function
@@ -510,17 +393,9 @@ filter_rows <- function(m, condition_func) {
     stop("Argument 'condition_func' must be a function.", call. = FALSE)
   }
 
-  get_julia_connection()
-
   # The R closure is passed directly: JuliaConnectoR forwards it to Julia via
   # its callback mechanism.
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.filter_rows", unwrap_julia_object(m), condition_func)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  jl_call("Juliora.filter_rows", m, condition_func)
 }
 
 #' Filter columns of a MatrixEntry based on a condition function
@@ -546,17 +421,9 @@ filter_cols <- function(m, condition_func) {
     stop("Argument 'condition_func' must be a function.", call. = FALSE)
   }
 
-  get_julia_connection()
-
   # The R closure is passed directly: JuliaConnectoR forwards it to Julia via
   # its callback mechanism.
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.filter_cols", unwrap_julia_object(m), condition_func)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  jl_call("Juliora.filter_cols", m, condition_func)
 }
 
 #' Drop redundant dimensions, or drop rows/columns from Juliora objects
@@ -650,21 +517,13 @@ drop.LeontiefFactorization <- function(x, indices, dims = 1, ...) {
 #' @noRd
 #' @keywords internal
 drop_impl <- function(m, indices, dims) {
-  get_julia_connection()
-
   indices_jl <- if (!is.null(names(indices))) {
     to_named_tuple(indices)
   } else {
     to_named_tuple_vector(indices)
   }
 
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.drop", unwrap_julia_object(m), indices_jl, dims = as.integer(dims))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  jl_call("Juliora.drop", m, indices_jl, dims = as.integer(dims))
 }
 
 #' Drop rows or columns from a MatrixEntry in place (modifies the object)
@@ -696,8 +555,6 @@ drop_mut <- function(m, indices, dims = 1) {
     stop("Argument 'dims' must be 1 or 2.", call. = FALSE)
   }
 
-  get_julia_connection()
-
   # Accept the same index forms as `drop`: a single named list becomes one
   # NamedTuple, an (unnamed) list of named lists becomes one NamedTuple per
   # element. Julia's `drop!` only takes a single NamedTuple, so multiple keys
@@ -711,20 +568,15 @@ drop_mut <- function(m, indices, dims = 1) {
     stop("Argument 'indices' must be a named list or a list of named lists.", call. = FALSE)
   }
 
-  res <- tryCatch({
-    proxy <- unwrap_julia_object(m)
-    for (indices_jl in index_list) {
-      proxy <- JuliaConnectoR::juliaCall("Juliora.drop!", proxy, indices_jl, dims = as.integer(dims))
-    }
-    proxy
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
+  proxy <- m
+  for (indices_jl in index_list) {
+    proxy <- jl_call("Juliora.drop!", proxy, indices_jl, dims = as.integer(dims), .wrap = FALSE)
+  }
+
   # Update R S3 object's native fields
-  m$col_indices <- .julia_df_to_dataframe(JuliaConnectoR::juliaCall("Base.getproperty", m$proxy, JuliaConnectoR::juliaEval(":col_indices")))
-  m$row_indices <- .julia_df_to_dataframe(JuliaConnectoR::juliaCall("Base.getproperty", m$proxy, JuliaConnectoR::juliaEval(":row_indices")))
-  
+  m$col_indices <- .julia_df_to_dataframe(jl_call("Base.getproperty", m, JuliaConnectoR::juliaEval(":col_indices"), .wrap = FALSE))
+  m$row_indices <- .julia_df_to_dataframe(jl_call("Base.getproperty", m, JuliaConnectoR::juliaEval(":row_indices"), .wrap = FALSE))
+
   return(m)
 }
 
@@ -751,18 +603,10 @@ filter_matrix <- function(m, row_condition, col_condition) {
   if (!is.function(row_condition) || !is.function(col_condition)) {
     stop("Row and column conditions must be functions.", call. = FALSE)
   }
-  
-  get_julia_connection()
 
   # R closures are passed directly: JuliaConnectoR forwards them to Julia via
   # its callback mechanism.
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.filter_matrix", unwrap_julia_object(m), row_condition, col_condition)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  jl_call("Juliora.filter_matrix", m, row_condition, col_condition)
 }
 
 #' Convert a MatrixEntry to long-form DataFrame
@@ -789,16 +633,8 @@ to_long_dataframe <- function(m, value_name = "value") {
   if (!is.character(value_name) || length(value_name) != 1) {
     stop("Argument 'value_name' must be a single character string.", call. = FALSE)
   }
-  
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.to_long_dataframe", unwrap_julia_object(m), value_name = value_name)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.data.frame(res)
+
+  as.data.frame(jl_call("Juliora.to_long_dataframe", m, value_name = value_name, .wrap = FALSE))
 }
 
 #' Convert a long-form DataFrame back to MatrixEntry format
@@ -822,16 +658,8 @@ from_long_dataframe <- function(df, value_col = "value", row_prefix = "row_", co
   if (!is.data.frame(df)) {
     stop("Argument 'df' must be a data.frame.", call. = FALSE)
   }
-  
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.from_long_dataframe", df, value_col = value_col, row_prefix = row_prefix, col_prefix = col_prefix)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
+
+  jl_call("Juliora.from_long_dataframe", df, value_col = value_col, row_prefix = row_prefix, col_prefix = col_prefix)
 }
 
 #' Group and aggregate matrix data by specified index columns
@@ -866,8 +694,6 @@ groupby_matrix <- function(m, ..., agg_func = "sum", rows = TRUE, value_name = "
     stop("Grouping columns must be non-empty strings.", call. = FALSE)
   }
 
-  get_julia_connection()
-
   # Character aggregation names are passed straight through to Julia, whose
   # groupby_matrix resolves them via `string_to_func`. Common R aggregation
   # functions are mapped to those same names; any other closure is passed as a
@@ -884,19 +710,15 @@ groupby_matrix <- function(m, ..., agg_func = "sum", rows = TRUE, value_name = "
     stop("Argument 'agg_func' must be a function or a character string naming a Julia function.", call. = FALSE)
   }
 
-  # Pass the grouping columns as a single list of Julia Symbols (delivered as
-  # one Vector{Symbol}), matching the Julia `groupby_matrix(::AbstractVector)`
-  # method — the same mechanism the working `groupby` wrapper uses. Splicing
-  # them as separate varargs mis-serializes across JuliaConnectoR.
-  grouping_cols_jl <- lapply(grouping_cols, function(col) JuliaConnectoR::juliaCall("Symbol", col))
-
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.groupby_matrix", unwrap_julia_object(m), grouping_cols_jl, agg_func = agg_func_jl, rows = rows, value_name = value_name)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.data.frame(res)
+  as.data.frame(jl_call(
+    "Juliora.groupby_matrix",
+    m,
+    grouping_cols,
+    agg_func = agg_func_jl,
+    rows = rows,
+    value_name = value_name,
+    .wrap = FALSE
+  ))
 }
 
 #' Sum matrix values by country codes
@@ -922,16 +744,7 @@ sum_by_country <- function(m, dimension = "both") {
     stop("Argument 'dimension' must be one of 'both', 'rows', or 'cols'.", call. = FALSE)
   }
 
-  get_julia_connection()
-  dim_jl <- JuliaConnectoR::juliaCall("Symbol", dimension)
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.sum_by_country", unwrap_julia_object(m), dimension = dim_jl)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.data.frame(res)
+  as.data.frame(jl_call("Juliora.sum_by_country", m, dimension = dimension, .wrap = FALSE))
 }
 
 #' Sum matrix values by sector codes
@@ -957,16 +770,7 @@ sum_by_sector <- function(m, dimension = "both") {
     stop("Argument 'dimension' must be one of 'both', 'rows', or 'cols'.", call. = FALSE)
   }
 
-  get_julia_connection()
-  dim_jl <- JuliaConnectoR::juliaCall("Symbol", dimension)
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.sum_by_sector", unwrap_julia_object(m), dimension = dim_jl)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.data.frame(res)
+  as.data.frame(jl_call("Juliora.sum_by_sector", m, dimension = dimension, .wrap = FALSE))
 }
 
 #' Add a calculated column to row or column indices
@@ -996,20 +800,10 @@ add_calculated_column <- function(m, col_name, calculation_func, to_rows = TRUE)
   if (!is.function(calculation_func)) {
     stop("Argument 'calculation_func' must be a function.", call. = FALSE)
   }
-  
-  get_julia_connection()
 
   # The R closure is passed directly: JuliaConnectoR forwards it to Julia via
   # its callback mechanism.
-  col_name_jl <- JuliaConnectoR::juliaCall("Symbol", col_name)
-
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.add_calculated_column", unwrap_julia_object(m), col_name_jl, calculation_func, to_rows = to_rows)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  jl_call("Juliora.add_calculated_column", m, col_name, calculation_func, to_rows = to_rows)
 }
 
 #' Pivot the matrix data to wide format
@@ -1039,24 +833,8 @@ pivot_matrix_to_wide <- function(m, row_vars, col_var, value_var = "value") {
   if (!is.character(col_var) || length(col_var) != 1) {
     stop("Argument 'col_var' must be a single character string.", call. = FALSE)
   }
-  
-  get_julia_connection()
-  
-  row_vars_jl <- if (length(row_vars) == 1) {
-    JuliaConnectoR::juliaCall("Symbol", row_vars)
-  } else {
-    # One R list of Symbols, delivered as a single Vector{Symbol} argument.
-    lapply(row_vars, function(col) JuliaConnectoR::juliaCall("Symbol", col))
-  }
-  col_var_jl <- JuliaConnectoR::juliaCall("Symbol", col_var)
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.pivot_matrix_to_wide", unwrap_julia_object(m), row_vars_jl, col_var_jl, value_var)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.data.frame(res)
+
+  as.data.frame(jl_call("Juliora.pivot_matrix_to_wide", m, row_vars, col_var, value_var, .wrap = FALSE))
 }
 
 #' Generate comprehensive summary statistics for the matrix data
@@ -1077,16 +855,8 @@ matrix_summary <- function(m) {
   if (!is_matrix_entry(m)) {
     stop("Argument 'm' must be a MatrixEntry or LeontiefFactorization object.", call. = FALSE)
   }
-  
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.matrix_summary", unwrap_julia_object(m))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.data.frame(res)
+
+  as.data.frame(jl_call("Juliora.matrix_summary", m, .wrap = FALSE))
 }
 
 #' Generate country-by-country flow summary
@@ -1107,16 +877,8 @@ country_summary <- function(m) {
   if (!is_matrix_entry(m)) {
     stop("Argument 'm' must be a MatrixEntry or LeontiefFactorization object.", call. = FALSE)
   }
-  
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Juliora.country_summary", unwrap_julia_object(m))
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.data.frame(res)
+
+  as.data.frame(jl_call("Juliora.country_summary", m, .wrap = FALSE))
 }
 
 #' Calculate environmental impact from production
@@ -1143,25 +905,13 @@ environmental_impact <- function(x, production) {
     stop("Argument 'production' must be numeric, a SeriesEntry, or a MatrixEntry.", call. = FALSE)
   }
   
-  get_julia_connection()
-  
-  production_arg <- if (is.numeric(production)) {
-    if (is.matrix(production)) production else as.numeric(production)
+  production_arg <- if (is.numeric(production) && !is.matrix(production)) {
+    as.numeric(production)
   } else {
-    unwrap_julia_object(production)
+    production
   }
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall(
-      "Juliora.environmental_impact",
-      unwrap_julia_object(x),
-      production_arg
-    )
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
+
+  jl_call("Juliora.environmental_impact", x, production_arg)
 }
 
 #' Calculate induced production using the Leontief Inverse
@@ -1191,20 +941,13 @@ induced_production <- function(mrio, consumer_countries = character(), producer_
     stop("Argument 'producer_countries' must be a character vector.", call. = FALSE)
   }
   
-  get_julia_connection()
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall(
-      "Juliora.induced_production", 
-      unwrap_julia_object(mrio), 
-      consumer_countries = as.list(consumer_countries), 
-      producer_countries = as.list(producer_countries)
-    )
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.data.frame(res)
+  as.data.frame(jl_call(
+    "Juliora.induced_production",
+    mrio,
+    consumer_countries = as.list(consumer_countries),
+    producer_countries = as.list(producer_countries),
+    .wrap = FALSE
+  ))
 }
 
 # Internal helper: light validation for the metadata helpers below. Accepts
@@ -1237,16 +980,7 @@ check_metadata_input <- function(x, fun_name) {
 #' }
 countries <- function(x) {
   check_metadata_input(x, "countries")
-  get_julia_connection()
-  
-  res <- tryCatch({
-    x_jl <- unwrap_julia_object(x)
-    JuliaConnectoR::juliaCall("Juliora.countries", x_jl)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.character(res)
+  as.character(jl_call("Juliora.countries", x, .wrap = FALSE))
 }
 
 #' Get unique countries in the MRIO database or data structure (alias)
@@ -1287,16 +1021,7 @@ country <- function(x) {
 #' }
 sectors <- function(x) {
   check_metadata_input(x, "sectors")
-  get_julia_connection()
-  
-  res <- tryCatch({
-    x_jl <- unwrap_julia_object(x)
-    JuliaConnectoR::juliaCall("Juliora.sectors", x_jl)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.character(res)
+  as.character(jl_call("Juliora.sectors", x, .wrap = FALSE))
 }
 
 #' Get unique sectors in the MRIO database or data structure (alias)
@@ -1335,16 +1060,7 @@ sector <- function(x) {
 #' }
 stressors <- function(x) {
   check_metadata_input(x, "stressors")
-  get_julia_connection()
-  
-  res <- tryCatch({
-    x_jl <- unwrap_julia_object(x)
-    JuliaConnectoR::juliaCall("Juliora.stressors", x_jl)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  as.character(res)
+  as.character(jl_call("Juliora.stressors", x, .wrap = FALSE))
 }
 
 #' Get unique stressors in the MRIO database or environmental extension (alias)
@@ -1401,27 +1117,15 @@ filter_sectors <- function(mrio, mask) {
     stop("Argument 'mask' must be a logical vector with no NA values.", call. = FALSE)
   }
 
-  get_julia_connection()
-
   # Length-1 R logicals cross JuliaConnectoR as scalar Bool rather than
   # Vector{Bool}; wrap them so Julia always receives an AbstractVector{Bool}.
   mask_jl <- if (length(mask) == 1L) {
-    JuliaConnectoR::juliaCall("Base.vect", as.logical(mask))
+    jl_call("Base.vect", as.logical(mask), .wrap = FALSE)
   } else {
     as.logical(mask)
   }
 
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall(
-      "Juliora.filter_sectors",
-      unwrap_julia_object(mrio),
-      mask_jl
-    )
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-
-  wrap_julia_object(res)
+  jl_call("Juliora.filter_sectors", mrio, mask_jl)
 }
 
 #' Filter sectors of an MRIO database

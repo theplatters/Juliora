@@ -150,7 +150,7 @@ wrap_julia_object <- function(proxy) {
   }
 
   jl_type <- tryCatch({
-    JuliaConnectoR::juliaCall("typeof", proxy)
+    jl_call("typeof", proxy, .wrap = FALSE)
   }, error = function(e) {
     NULL
   })
@@ -200,31 +200,62 @@ wrap_julia_object <- function(proxy) {
 
 #' Unwrap wrapped R S3 classes back to Julia proxies
 #'
+#' Recursively unwraps Juliora S3 wrapper objects, including those nested inside
+#' plain lists (while leaving classed list-like objects such as `data.frame` and
+#' `JuliaProxy` untouched).
+#'
 #' @param x An object.
-#' @return The underlying JuliaProxy or the object itself.
+#' @return The underlying JuliaProxy, a list with unwrapped elements, or the
+#'   object itself.
 #' @noRd
 #' @keywords internal
 unwrap_julia_object <- function(x) {
-  if (inherits(x, "MatrixEntry")) {
-    return(x$proxy)
-  } else if (inherits(x, "SeriesEntry")) {
-    return(x$proxy)
-  } else if (inherits(x, "EnvironmentalExtension")) {
-    return(x$proxy)
-  } else if (inherits(x, "LeontiefFactorization")) {
-    return(x$proxy)
-  } else if (inherits(x, "MRIO")) {
-    return(attr(x, "julia_proxy"))
-  } else if (inherits(x, "MRIOGraph")) {
-    return(x$proxy)
-  } else if (inherits(x, "CommunityResult")) {
-    return(x$proxy)
-  } else if (inherits(x, "GroupedMatrixEntry")) {
-    return(x$proxy)
-  } else if (inherits(x, "GroupedSeriesEntry")) {
+  if (inherits(x, "MatrixEntry") ||
+    inherits(x, "SeriesEntry") ||
+    inherits(x, "EnvironmentalExtension") ||
+    inherits(x, "LeontiefFactorization") ||
+    inherits(x, "MRIOGraph") ||
+    inherits(x, "CommunityResult") ||
+    inherits(x, "GroupedMatrixEntry") ||
+    inherits(x, "GroupedSeriesEntry")) {
     return(x$proxy)
   }
-  return(x)
+  if (inherits(x, "MRIO")) {
+    return(attr(x, "julia_proxy"))
+  }
+  if (is.list(x) && !is.object(x)) {
+    return(lapply(x, unwrap_julia_object))
+  }
+  x
+}
+
+#' Call a Julia function through a single adapter
+#'
+#' Ensures the Julia connection is active, recursively unwraps Juliora S3
+#' wrapper arguments (including inside plain lists), calls
+#' `JuliaConnectoR::juliaCall`, translates errors into a uniform
+#' `"Julia Error: ..."` format, and optionally wraps the returned Julia proxy.
+#'
+#' @param fn A character string naming the Julia function to call.
+#' @param ... Positional and keyword arguments forwarded to `fn`.
+#' @param .wrap Logical; when `TRUE` (default), wrap the returned Julia proxy
+#'   with `wrap_julia_object()`. Set to `FALSE` to return the raw result.
+#' @return The wrapped (or raw, when `.wrap = FALSE`) result from Julia.
+#' @noRd
+#' @keywords internal
+jl_call <- function(fn, ..., .wrap = TRUE) {
+  get_julia_connection()
+  args <- lapply(list(...), unwrap_julia_object)
+  res <- tryCatch(
+    do.call(JuliaConnectoR::juliaCall, c(list(fn), args), quote = TRUE),
+    error = function(e) {
+      stop("Julia Error: ", conditionMessage(e), call. = FALSE)
+    }
+  )
+  if (isTRUE(.wrap)) {
+    return(wrap_julia_object(res))
+  }
+  res
 }
 
 #' Convert R named list to Julia NamedTuple proxy
@@ -239,7 +270,7 @@ to_named_tuple <- function(x) {
   }
   keys <- names(x)
   vals <- unname(x)
-  JuliaConnectoR::juliaCall("Juliora.make_named_tuple", keys, as.list(vals))
+  jl_call("Juliora.make_named_tuple", keys, as.list(vals), .wrap = FALSE)
 }
 
 #' Convert R list of named lists to Julia Vector\{NamedTuple\} proxy
@@ -256,11 +287,11 @@ to_named_tuple_vector <- function(x) {
     warning("Input is a named list; treating it as a single NamedTuple.", call. = FALSE)
     return(to_named_tuple(x))
   }
-  
+
   keys_list <- lapply(x, names)
   vals_list <- lapply(x, function(item) as.list(unname(item)))
-  
-  JuliaConnectoR::juliaCall("Juliora.make_named_tuple_vector", keys_list, vals_list)
+
+  jl_call("Juliora.make_named_tuple_vector", keys_list, vals_list, .wrap = FALSE)
 }
 
 # Map common R aggregation functions to Juliora aggregation-name strings, so
@@ -298,7 +329,7 @@ to_named_tuple_vector <- function(x) {
 .julia_df_to_dataframe <- function(df_proxy) {
   df <- as.data.frame(df_proxy)
   nm <- tryCatch(
-    as.character(JuliaConnectoR::juliaCall("names", df_proxy)),
+    as.character(jl_call("names", df_proxy, .wrap = FALSE)),
     error = function(e) NULL
   )
   if (!is.null(nm) && length(nm) == ncol(df)) {
@@ -316,8 +347,8 @@ to_named_tuple_vector <- function(x) {
 #' @noRd
 #' @keywords internal
 new_matrix_entry <- function(proxy) {
-  col_indices <- .julia_df_to_dataframe(JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":col_indices")))
-  row_indices <- .julia_df_to_dataframe(JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":row_indices")))
+  col_indices <- .julia_df_to_dataframe(jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":col_indices"), .wrap = FALSE))
+  row_indices <- .julia_df_to_dataframe(jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":row_indices"), .wrap = FALSE))
   
   structure(
     list(
@@ -343,8 +374,8 @@ print.MatrixEntry <- function(x, ...) {
     cat("(empty data matrix)\n")
     return(invisible(x))
   }
-  data_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", x$proxy, JuliaConnectoR::juliaEval(":data"))
-  sub_data <- JuliaConnectoR::juliaCall("Base.getindex", data_proxy, seq_len(n_r), seq_len(n_c))
+  data_proxy <- jl_call("Base.getproperty", x, JuliaConnectoR::juliaEval(":data"), .wrap = FALSE)
+  sub_data <- jl_call("Base.getindex", data_proxy, seq_len(n_r), seq_len(n_c), .wrap = FALSE)
   # Convert to matrix for print formatting
   if (is.vector(sub_data)) {
     sub_data <- matrix(sub_data, nrow = n_r, ncol = n_c)
@@ -360,7 +391,7 @@ print.MatrixEntry <- function(x, ...) {
 #' @noRd
 #' @keywords internal
 new_series_entry <- function(proxy) {
-  col_indices <- .julia_df_to_dataframe(JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":col_indices")))
+  col_indices <- .julia_df_to_dataframe(jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":col_indices"), .wrap = FALSE))
   
   structure(
     list(
@@ -382,8 +413,8 @@ print.SeriesEntry <- function(x, ...) {
     cat("(empty data vector)\n")
     return(invisible(x))
   }
-  data_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", x$proxy, JuliaConnectoR::juliaEval(":data"))
-  sub_data <- JuliaConnectoR::juliaCall("Base.getindex", data_proxy, seq_len(n_e))
+  data_proxy <- jl_call("Base.getproperty", x, JuliaConnectoR::juliaEval(":data"), .wrap = FALSE)
+  sub_data <- jl_call("Base.getindex", data_proxy, seq_len(n_e), .wrap = FALSE)
   print(sub_data)
   invisible(x)
 }
@@ -395,9 +426,9 @@ print.SeriesEntry <- function(x, ...) {
 #' @noRd
 #' @keywords internal
 new_environmental_extension <- function(proxy) {
-  f_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":F"))
-  a_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":A"))
-  f_y_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":F_Y"))
+  f_proxy <- jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":F"), .wrap = FALSE)
+  a_proxy <- jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":A"), .wrap = FALSE)
+  f_y_proxy <- jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":F_Y"), .wrap = FALSE)
 
   structure(
     list(
@@ -428,8 +459,8 @@ print.EnvironmentalExtension <- function(x, ...) {
 #' @noRd
 #' @keywords internal
 new_leontief_factorization <- function(proxy) {
-  col_indices <- .julia_df_to_dataframe(JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":col_indices")))
-  row_indices <- .julia_df_to_dataframe(JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":row_indices")))
+  col_indices <- .julia_df_to_dataframe(jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":col_indices"), .wrap = FALSE))
+  row_indices <- .julia_df_to_dataframe(jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(":row_indices"), .wrap = FALSE))
   
   structure(
     list(
@@ -481,10 +512,9 @@ new_mrio <- function(proxy) {
 
   # `name` is validated against the fixed whitelist above, so interpolating
   # it into a constant Julia Symbol expression is safe.
-  prop_proxy <- JuliaConnectoR::juliaCall("Base.getproperty", proxy, JuliaConnectoR::juliaEval(paste0(":", name)))
   # Fields that are `nothing` in Julia (e.g. `$env` or `$L` on MRIO objects
   # built without them) arrive as NULL and pass through unchanged.
-  wrap_julia_object(prop_proxy)
+  jl_call("Base.getproperty", proxy, JuliaConnectoR::juliaEval(paste0(":", name)))
 }
 
 #' @export
@@ -519,7 +549,7 @@ names.MRIO <- function(x) {
 print.MRIO <- function(x, ...) {
   proxy <- attr(x, "julia_proxy")
   jl_type <- tryCatch({
-    JuliaConnectoR::juliaCall("typeof", proxy)
+    jl_call("typeof", proxy, .wrap = FALSE)
   }, error = function(e) {
     "MRIO"
   })
@@ -548,10 +578,9 @@ is_matrix_entry <- function(x) {
 `[.MatrixEntry` <- function(x, i, j, ...) {
   i_missing <- missing(i)
   j_missing <- missing(j)
-  
+
   get_julia_connection()
-  x_jl <- unwrap_julia_object(x)
-  
+
   convert_index_arg <- function(arg, is_missing) {
     if (is_missing) {
       return(JuliaConnectoR::juliaEval(":"))
@@ -568,17 +597,11 @@ is_matrix_entry <- function(x) {
     }
     stop("Subsetting index must be logical or a list representation of NamedTuple(s).", call. = FALSE)
   }
-  
+
   i_jl <- convert_index_arg(i, i_missing)
   j_jl <- convert_index_arg(j, j_missing)
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Base.getindex", x_jl, i_jl, j_jl)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  wrap_julia_object(res)
+
+  jl_call("Base.getindex", x, i_jl, j_jl)
 }
 
 #' Subset LeontiefFactorization
@@ -603,7 +626,7 @@ dim.MatrixEntry <- function(x) {
 #' @export
 `$.MatrixEntry` <- function(x, name) {
   if (name == "data") {
-    return(JuliaConnectoR::juliaCall("Base.getproperty", x$proxy, JuliaConnectoR::juliaEval(":data")))
+    return(jl_call("Base.getproperty", x, JuliaConnectoR::juliaEval(":data"), .wrap = FALSE))
   }
   x[[name]]
 }
@@ -611,7 +634,7 @@ dim.MatrixEntry <- function(x) {
 #' @export
 `[[.MatrixEntry` <- function(x, i, ...) {
   if (identical(i, "data")) {
-    return(JuliaConnectoR::juliaCall("Base.getproperty", x$proxy, JuliaConnectoR::juliaEval(":data")))
+    return(jl_call("Base.getproperty", x, JuliaConnectoR::juliaEval(":data"), .wrap = FALSE))
   }
   NextMethod()
 }
@@ -645,34 +668,19 @@ names.MatrixEntry <- function(x) {
 #' @export
 `[.SeriesEntry` <- function(x, i, ...) {
   if (missing(i)) {
-    return(JuliaConnectoR::juliaCall("Base.getproperty", x$proxy, JuliaConnectoR::juliaEval(":data")))
+    return(jl_call("Base.getproperty", x, JuliaConnectoR::juliaEval(":data"), .wrap = FALSE))
   }
-  
-  get_julia_connection()
-  x_jl <- unwrap_julia_object(x)
-  
+
   if (is.logical(i) || is.numeric(i)) {
-    res <- tryCatch({
-      JuliaConnectoR::juliaCall("Base.getindex", x_jl, i)
-    }, error = function(e) {
-      stop("Julia Error: ", e$message, call. = FALSE)
-    })
-    return(wrap_julia_object(res))
+    return(jl_call("Base.getindex", x, i))
   }
-  
+
   if (!is.list(i) || is.null(names(i))) {
     stop("Subsetting index for SeriesEntry must be a logical vector, numeric indices, or a named list.", call. = FALSE)
   }
-  
+
   i_jl <- to_named_tuple(i)
-  
-  res <- tryCatch({
-    JuliaConnectoR::juliaCall("Base.getindex", x_jl, i_jl)
-  }, error = function(e) {
-    stop("Julia Error: ", e$message, call. = FALSE)
-  })
-  
-  res
+  jl_call("Base.getindex", x, i_jl, .wrap = FALSE)
 }
 
 #' Length of SeriesEntry
@@ -687,7 +695,7 @@ length.SeriesEntry <- function(x) {
 #' @export
 `$.SeriesEntry` <- function(x, name) {
   if (name == "data") {
-    return(JuliaConnectoR::juliaCall("Base.getproperty", x$proxy, JuliaConnectoR::juliaEval(":data")))
+    return(jl_call("Base.getproperty", x, JuliaConnectoR::juliaEval(":data"), .wrap = FALSE))
   }
   x[[name]]
 }
@@ -695,7 +703,7 @@ length.SeriesEntry <- function(x) {
 #' @export
 `[[.SeriesEntry` <- function(x, i, ...) {
   if (identical(i, "data")) {
-    return(JuliaConnectoR::juliaCall("Base.getproperty", x$proxy, JuliaConnectoR::juliaEval(":data")))
+    return(jl_call("Base.getproperty", x, JuliaConnectoR::juliaEval(":data"), .wrap = FALSE))
   }
   NextMethod()
 }

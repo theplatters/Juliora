@@ -521,15 +521,16 @@ struct GroupedMatrixEntry <: AbstractMatrixEntry
 end
 
 function groupby(m::MatrixEntry, cols; dims::Int = 1)
+    norm_cols = _r_symbols(cols)
     if dims == 1
-        grouped = DataFrames.groupby(m.row_indices, cols)
+        grouped = DataFrames.groupby(m.row_indices, norm_cols)
     elseif dims == 2
-        grouped = DataFrames.groupby(m.col_indices, cols)
+        grouped = DataFrames.groupby(m.col_indices, norm_cols)
     else
         throw(ArgumentError("dims must be 1 (rows) or 2 (columns)"))
     end
 
-    return GroupedMatrixEntry(m, grouped, dims, cols)
+    return GroupedMatrixEntry(m, grouped, dims, norm_cols)
 end
 
 function aggregate(gm::GroupedMatrixEntry, func::Function = sum)

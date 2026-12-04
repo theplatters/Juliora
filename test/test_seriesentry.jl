@@ -148,3 +148,15 @@ end
     dup_se = @test_logs (:warn,) SeriesEntry([1.0, 2.0], DataFrame(K = ["a", "a"]))
     @test dup_se.col_lookup[(K = "a",)] == 2
 end
+
+@testset "SeriesEntry String-accepting groupby" begin
+    se = SeriesEntry([10.0, 20.0, 30.0], DataFrame(Country = ["USA", "USA", "CHN"], Sector = ["Agr", "Man", "Agr"]))
+    gs_sym = IO.groupby(se, :Country)
+    gs_str = IO.groupby(se, "Country")
+    @test gs_str.cols === :Country
+    @test aggregate(gs_str, sum).data == aggregate(gs_sym, sum).data
+
+    gs_vec = IO.groupby(se, ["Country", "Sector"])
+    @test gs_vec.cols == [:Country, :Sector]
+    @test aggregate(gs_vec, sum).data == aggregate(IO.groupby(se, [:Country, :Sector]), sum).data
+end
